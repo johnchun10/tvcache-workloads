@@ -52,7 +52,7 @@ All of these are in the run's `report.md` (and `metrics.json`) unless marked.
 | Cache hit rate; hit rate of new sequences | Covered |
 | LPM hit rate; LPM hit rate of new prefixes | Covered |
 | % execution time saved by LPM hits | Covered |
-| Median tool-call execution time | Covered (lookup to return, hits included) |
+| Median tool-call execution time | Covered: `median_exec_s` (executed commands only); `median_latency_s` is lookup to return, hits included, so it adds resumes, replays and snapshots |
 | Nodes, snapshots, snapshot bytes per epoch | Covered (a dump at each epoch end; sizes from the manager log) |
 | [M] Preempted; depth reached; graph depth per round | Covered |
 | [M] Contraction walltime; idle time per round | Covered |

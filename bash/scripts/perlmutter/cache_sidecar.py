@@ -133,7 +133,8 @@ class Control:
             for task in dict.fromkeys(tasks):
                 cache_id = self.cache_id(task)
                 self.last_end[cache_id] = now
-                self.log("graph", task=cache_id, step=step, epoch=epoch,
+                # `ended`: when the step ended; this event is written after the dump above.
+                self.log("graph", task=cache_id, step=step, epoch=epoch, ended=now,
                          graph_depth=graph_depth(dump.get(cache_id)),
                          graph_nodes=(dump.get(cache_id) or {}).get("number_of_nodes"))
             if request.get("last"):
