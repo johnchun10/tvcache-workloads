@@ -127,6 +127,10 @@ It is written when training ends, and again by the tvverify job. To rebuild it:
 - **new_prefix_lpm_hit_rate:** the same, for snapshots reached through a
   merged prefix.
 - **lpm_time_saved_pct:** command time skipped thanks to those resumes.
+- **median_exec_s:** median run time of the commands that actually ran.
+- **median_latency_s:** median time from a lookup to its answer, hits included.
+  A miss adds the container resume, any replayed commands and the snapshot
+  taken after it, so this can exceed the commands' own run time.
 - **nodes:** one per stored command, with its history.
 - **graph_depth:** the longest stored command chain.
 - **snapshots:** saved container states. One is only taken after a command
@@ -147,6 +151,12 @@ It is written when training ends, and again by the tvverify job. To rebuild it:
   are compared. Paths that still differ count as noise for that task (in
   `state.json`), and a task that can't be compared is never contracted.
 - **Preempted:** the round stopped because a rollout came back.
+- **idle_s, epoch, step, graph_depth of a round:** the idle window the round
+  started in, and the step that ended just before it (with the graph it left).
+- **merged_nodes:** nodes a round removed, including children merged because
+  their parents were (needs a tvcache-rust and tvclient that report it; with
+  older ones it counts only the merged siblings, so it equals
+  equal_comparisons).
 - **Fork bank:** TVCache's prewarming. While one step runs, it starts
   containers for the next step's tasks and restores the `--top-k` most-used
   snapshots.

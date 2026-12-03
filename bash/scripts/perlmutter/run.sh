@@ -18,6 +18,7 @@
 #
 # Flags:
 #   --cache none|tvcache|contraction   no cache / TVCache / TVCache with graph contraction
+#   --record                           a TVCache run recorded for replay.py (state digest after every command)
 #   --threshold X                      contraction: similarity threshold, e.g. 0.8 0.9 0.95
 #   --embedder minilm|embeddinggemma2  contraction: embedding model (or a sentence-transformers name)
 #   --budget N                         contraction: live sandboxes all contraction jobs share
@@ -64,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     --no-verify)  VERIFY=0; shift ;;
     --prebuild)   MODE=prebuild; shift ;;
     --dry-run)    DRY_RUN=1; shift ;;
+    --record)     RECORD=1; CACHE=tvcache; shift ;;
     -h|--help)    usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -86,9 +88,11 @@ TASKS="$(echo $TASKS)"   # one line, single spaces
 
 LABEL="$PRESET-$CACHE"
 [[ "$CACHE" == contraction ]] && LABEL="$LABEL-t$THRESHOLD-$EMBEDDER"
+[[ "${RECORD:-0}" == 1 ]] && LABEL="$LABEL-record"
 [[ "$MODE" == train ]] || LABEL="$LABEL-$MODE"
 [[ -z "$NAME" ]] || LABEL="$LABEL-$NAME"
 
+export RECORD="${RECORD:-0}"
 export TOP_K PRESET TASKS CACHE THRESHOLD EMBEDDER BUDGET EPOCHS ROLLOUTS BATCH MAX_TOKENS VERIFY MODE
 export RUN_LABEL="$LABEL"
 [[ -z "${SNAPSHOT_THRESHOLD+set}" ]] || export SNAPSHOT_THRESHOLD
