@@ -92,6 +92,18 @@ if [[ "${STAGE_ENV:-1}" == 1 && -f "$TVROOT/verl-env.tar" && "$VERL_PY" == "$TVR
   fi
   export VERL_PY="$stage/verl-env/bin/python"
 fi
+# The same for the embedding service's env (pack_embed_env.sh), on the node
+# that runs it: from $SCRATCH its imports took over 15 min (job 62899458).
+if [[ "${STAGE_ENV:-1}" == 1 && "$CACHE" == contraction && "$ROLE" != server && -f "$TVROOT/embed-env.tar" \
+      && "$EMBED_PY" == "$TVROOT/embed-env/bin/python" ]]; then
+  stage="/tmp/$USER-embed"
+  if [[ ! -x "$stage/embed-env/bin/python" ]]; then
+    started=$SECONDS
+    mkdir -p "$stage.tmp" && tar -xf "$TVROOT/embed-env.tar" -C "$stage.tmp" && mv "$stage.tmp" "$stage"
+    echo "staged embed-env into $stage in $(( SECONDS - started )) s" | tee -a "$RUN/logs/run.txt"
+  fi
+  export EMBED_PY="$stage/embed-env/bin/python"
+fi
 export TVCACHE_NAMESPACE="$(basename "$RUN")"   # a fresh trie per run
 export TVCACHE_COMMAND_TIMEOUT="$COMMAND_TIMEOUT"
 # Fixed snapshot threshold (seconds of un-snapshotted runtime), so misses go
@@ -329,7 +341,7 @@ start_embedder() {
   EMBED_SERVICE=$!; PIDS+=("$EMBED_SERVICE")
   local waited=0
   until (exec 3<>"/dev/tcp/127.0.0.1/$TVCACHE_EMBED_PORT") 2>/dev/null; do
-    if ! kill -0 "$EMBED_SERVICE" 2>/dev/null || (( waited >= 900 )); then
+    if ! kill -0 "$EMBED_SERVICE" 2>/dev/null || (( waited >= 1800 )); then
       echo "embedding service ($EMBEDDER) did not start; last lines of logs/embed.log:" | tee -a "$RUN/logs/run.txt" >&2
       tail -n 5 "$RUN/logs/embed.log" | tee -a "$RUN/logs/run.txt" >&2
       exit 1
