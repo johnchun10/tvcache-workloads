@@ -28,7 +28,10 @@ PRESET="${PRESET:?submit with submit_hetjob.sh (sets PRESET)}"
 ARGS=()
 [[ -s "$RUN_BASE/run_args" ]] && mapfile -t ARGS < "$RUN_BASE/run_args"
 CACHES="${CACHES:-}"
-echo "$(date +%FT%T) job $SLURM_JOB_ID: cpu $SLURM_JOB_NODELIST_HET_GROUP_0, gpu $SLURM_JOB_NODELIST_HET_GROUP_1, preset $PRESET ${ARGS[*]+${ARGS[*]}}${CACHES:+, caches: $CACHES}"
+CONTRACTION_NODE="${CONTRACTION_NODE:-0}"   # 1: component 2 is a CPU node for contraction alone (submit_hetjob.sh --contraction-node)
+nodes="cpu $SLURM_JOB_NODELIST_HET_GROUP_0, gpu $SLURM_JOB_NODELIST_HET_GROUP_1"
+[[ "$CONTRACTION_NODE" != 1 ]] || nodes+=", contraction ${SLURM_JOB_NODELIST_HET_GROUP_2:-?}"
+echo "$(date +%FT%T) job $SLURM_JOB_ID: $nodes, preset $PRESET ${ARGS[*]+${ARGS[*]}}${CACHES:+, caches: $CACHES}"
 
 modes=(${CACHES:-""})
 status=0
@@ -54,6 +57,14 @@ for cache in "${modes[@]}"; do
     /usr/bin/env ROLE=server RUN="$RUN" RESUME_FROM="$resume" \
     bash "$HERE/run.sh" "$PRESET" ${ARGS[@]+"${ARGS[@]}"} ${flags[@]+"${flags[@]}"} > "$RUN/server.out" 2>&1 &
   SERVER=$!
+  CONTRACTOR=""
+  if [[ "$CONTRACTION_NODE" == 1 ]]; then
+    rm -f "$RUN/contraction.done"
+    srun --het-group=2 -N 1 -n 1 -c 256 --mem=0 --cpu-bind=none \
+      /usr/bin/env ROLE=contractor RUN="$RUN" \
+      bash "$HERE/run.sh" "$PRESET" ${ARGS[@]+"${ARGS[@]}"} ${flags[@]+"${flags[@]}"} > "$RUN/contractor.out" 2>&1 &
+    CONTRACTOR=$!
+  fi
   srun --het-group=1 "${gpu_step[@]}" \
     /usr/bin/env ROLE=client RUN="$RUN" RESUME_FROM="$resume" \
     bash "$HERE/run.sh" "$PRESET" ${ARGS[@]+"${ARGS[@]}"} ${flags[@]+"${flags[@]}"} > "$RUN/client.out" 2>&1
@@ -68,6 +79,10 @@ for cache in "${modes[@]}"; do
   # Slurm killed at its next restart: ISSUES.md #33.)
   wait "$SERVER"; server_status=$?   # kept first: $(date) below would reset $?
   echo "$(date +%FT%T) ${cache:-preset}: server exited $server_status"
+  if [[ -n "$CONTRACTOR" ]]; then
+    wait "$CONTRACTOR"; contractor_status=$?
+    echo "$(date +%FT%T) ${cache:-preset}: contractor exited $contractor_status"
+  fi
   (( client_status != 0 )) && status=$client_status
 done
 

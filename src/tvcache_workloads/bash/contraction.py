@@ -352,13 +352,20 @@ async def serve(args: argparse.Namespace) -> None:
     extra = {}
     if "on_summary" in inspect.signature(Contractor).parameters:  # newer tvclient
         extra["on_summary"] = lambda task, summary: events.write("round", task, **dataclasses.asdict(summary))
+    if args.fresh_starts:
+        # A manager on another node has none of the rollouts' snapshots: build
+        # every sandbox from a fresh start and replay its path instead.
+        if "restore_snapshots" not in inspect.signature(Contractor).parameters:
+            raise SystemExit("--fresh-starts needs a tvclient whose Contractor takes restore_snapshots")
+        extra["restore_snapshots"] = False
     contractor = Contractor(
         sandbox, BashToolCall, args.threshold, args.max_sandboxes,
         host=args.cache_host, port=args.cache_port, timeout=args.cache_timeout, **extra,
     )
     skip = frozenset(task for task, learned in load_calibration().items() if not learned.get("comparable", True))
     coordinator = Coordinator(contractor, events, args.grace, args.lease, skip)
-    events.write("serve", threshold=args.threshold, max_sandboxes=args.max_sandboxes, skip=sorted(skip))
+    events.write("serve", threshold=args.threshold, max_sandboxes=args.max_sandboxes, skip=sorted(skip),
+                 manager_url=args.manager_url, fresh_starts=args.fresh_starts, sandbox_nice=args.sandbox_nice)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -394,6 +401,9 @@ def main() -> None:
     run.add_argument("--cache-port", type=int, default=int(os.environ.get("TVCACHE_PORT") or 7878))
     run.add_argument("--cache-timeout", type=float, default=30.0)
     run.add_argument("--manager-url", default=os.environ.get("TVCACHE_MANAGER_URL", DEFAULT_MANAGER_URL))
+    run.add_argument("--fresh-starts", action="store_true",
+                     help="never restore the cache's snapshots: start each sandbox fresh and replay its path "
+                          "(for a manager on its own node, which the snapshots are not on)")
     run.add_argument("--snapshot-mode", default=os.environ.get("TVCACHE_SNAPSHOT_MODE") or "cold")
     run.add_argument("--grace", type=float, default=2.0, help="seconds a task must be free before contracting")
     run.add_argument("--lease", type=float, default=5400.0, help="seconds after which a rollout's hold expires")

@@ -487,3 +487,16 @@ def test_trainer_counts_a_prompt_added_mid_step_as_that_steps_task(trainer_run):
     assert ends[0] == ["t0", "t1", "t2"]
     # No prompt is lost or repeated; later steps just start one prompt further on.
     assert [task for step in trainer.submitted for task in step] == tasks + ["t0"]
+
+
+def test_rollouts_find_a_coordinator_on_its_own_node(monkeypatch):
+    from tvcache_workloads.bash.verl import session as session_module
+
+    monkeypatch.setattr(session_module, "TvcacheToolExecutor", lambda *a, **kw: FakeExecutor())
+    same = session_module.make_session("t", CacheSettings(cache_host="cpu1", contraction_port=7879))
+    assert (same.gate.host, same.gate.port) == ("cpu1", 7879)  # default: beside the cache server
+    monkeypatch.setenv("TVCACHE_CONTRACTION_HOST", "cpu2")
+    monkeypatch.setenv("TVCACHE_CONTRACTION_PORT", "7879")
+    monkeypatch.setenv("TVCACHE_HOST", "cpu1")
+    own = session_module.make_session("t", CacheSettings.from_config({}))
+    assert (own.gate.host, own.gate.port) == ("cpu2", 7879)

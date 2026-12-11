@@ -115,6 +115,71 @@ def test_equivalent_commands_are_merged_and_the_merged_tree_still_reads(cache_se
     assert check_structure(graph) == []
 
 
+def test_contraction_on_its_own_manager_replays_from_a_fresh_start(cache_server, cache_task_id, tmp_path):
+    """With restore_snapshots=False, contraction runs on a second manager (as on
+    a separate node) that has none of the rollouts' snapshots: it starts every
+    sandbox fresh, replays the path, and still merges the equivalent pair,
+    without one request to the rollouts' manager."""
+    host, port = cache_server
+    rollouts, contraction = FakeManager(), FakeManager()
+    RolloutSandbox = TerminalBenchSandbox.with_config(
+        SandboxConfig(manager_url="http://rollouts", command_timeout_sec=5, transport=rollouts.transport())
+    )
+    ContractionSandbox = TerminalBenchSandbox.with_config(
+        SandboxConfig(manager_url="http://contraction", command_timeout_sec=5, transport=contraction.transport())
+    )
+    set_embedder(KeywordEmbedder())
+    events = EventLog(tmp_path / "events.jsonl")
+
+    async def rollout(commands):
+        executor = TvcacheToolExecutor(
+            RolloutSandbox, BashToolCall, cache_task_id, host=host, port=port,
+            adaptive=False, fixed_threshold_seconds=1e-6, embed_tool_calls=True,
+        )
+        history = []
+        async with executor:
+            for command in commands:
+                history.append(BashToolCall(command))
+                await executor.lookup_or_execute(history)
+
+    async def go():
+        await rollout(["echo hi > f", "cat f"])
+        await rollout(["echo hi > /app/f", "cat f"])
+        await rollout(["echo other > g"])
+        before_contraction = len(rollouts.requests)
+        undo = instrument(events)
+        coordinator = Coordinator(
+            Contractor(ContractionSandbox, BashToolCall, 0.9, 4, host=host, port=port, timeout=10,
+                       restore_snapshots=False),
+            events, grace_seconds=0,
+        )
+        try:
+            hold = await coordinator.acquire(cache_task_id)
+            await coordinator.release(cache_task_id, hold)
+            for _ in range(200):
+                if '"job_end"' in (events.path.read_text() if events.path.exists() else ""):
+                    break
+                await asyncio.sleep(0.1)
+        finally:
+            await coordinator.close()
+            undo()
+        contraction_requests = rollouts.requests[before_contraction:]
+        async with TVCacheClient(host, port) as client:
+            after = (await client.dump_all())[cache_task_id]
+        await release_task_snapshots(cache_task_id, RolloutSandbox, host=host, port=port)
+        return contraction_requests, after
+
+    contraction_requests, after = asyncio.run(go())
+
+    hi, hi_abs, other = (BashToolCall(c).serialize() for c in ("echo hi > f", "echo hi > /app/f", "echo other > g"))
+    assert sorted(sorted(calls) for calls, _ in node_children(after["root"])) == sorted([sorted([hi, hi_abs]), [other]])
+    assert contraction_requests == []  # the rollouts' manager never heard from contraction
+    assert contraction.calls("/restore") == [] and len(contraction.calls("/start")) >= 2
+    totals = summarize(events.path)["totals"]
+    assert totals["merged_classes"] == 1
+    assert contraction.terminals == {}  # every sandbox it started is stopped
+
+
 def test_a_job_applies_and_ends_before_its_sandboxes_are_stopped(cache_server, cache_task_id, tmp_path):
     """Rollouts wait for a task's job to end, so the job hands its sandbox
     cleanup off after the apply; the cleanup keeps the budget until it's done."""
