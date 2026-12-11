@@ -60,6 +60,9 @@ class FakeManager:
         self.snapshots: Dict[str, Terminal] = {}
         self.requests: List[tuple] = []  # (endpoint, payload)
         self.fail: Dict[str, tuple] = {}  # endpoint -> (status, body), one-shot
+        # endpoint -> how many more requests do their work but answer too late
+        # (the client sees a read timeout), like a manager under load
+        self.late: Dict[str, int] = {}
         self.test_error: Optional[str] = None
         self._ids = itertools.count()
 
@@ -79,7 +82,11 @@ class FakeManager:
             handler = None
         if handler is None:
             return httpx.Response(404, json={"error": "no such endpoint"})
-        return handler(payload)
+        response = handler(payload)
+        if self.late.get(endpoint):
+            self.late[endpoint] -= 1
+            raise httpx.ReadTimeout("the manager answered too late", request=request)
+        return response
 
     def live_ids(self) -> List[str]:
         return sorted(self.terminals)

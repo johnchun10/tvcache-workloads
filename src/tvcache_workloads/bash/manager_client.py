@@ -13,6 +13,10 @@ by reading the source and calling a live server:
     POST /stop           {"id"}                                  -> 200 {"status": "stopped"}
                                                                     500 for an unknown id
 
+/start and /restore also take an optional "nice" (1-19, sandbox-nice branch
+of our fork): the manager renices the sandbox's processes so they yield the
+CPU to normal-priority sandboxes. An older manager ignores the field.
+
 Cold snapshots (main of our container-manager-public fork):
 
     POST /snapshot         {"id"}           -> 200 {"snapshot_id"}; 404 unknown terminal
@@ -90,8 +94,9 @@ class ManagerClient:
         # Injected in tests (httpx.MockTransport); None means real network.
         self._transport = transport
 
-    async def start(self, task_name: str) -> str:
-        body = await self._post("/start", {"task_name": task_name}, self.timeouts.start)
+    async def start(self, task_name: str, nice: int = 0) -> str:
+        payload = {"task_name": task_name, **({"nice": nice} if nice else {})}
+        body = await self._post("/start", payload, self.timeouts.start)
         return self._field(body, "/start", "id", str)
 
     async def execute(self, terminal_id: str, command: str, timeout_sec: float) -> None:
@@ -116,8 +121,9 @@ class ManagerClient:
         body = await self._post("/snapshot", {"id": terminal_id}, self.timeouts.snapshot)
         return self._field(body, "/snapshot", "snapshot_id", str)
 
-    async def restore(self, snapshot_id: str) -> str:
-        body = await self._post("/restore", {"snapshot_id": snapshot_id}, self.timeouts.restore)
+    async def restore(self, snapshot_id: str, nice: int = 0) -> str:
+        payload = {"snapshot_id": snapshot_id, **({"nice": nice} if nice else {})}
+        body = await self._post("/restore", payload, self.timeouts.restore)
         return self._field(body, "/restore", "id", str)
 
     async def delete_snapshot(self, snapshot_id: str) -> None:

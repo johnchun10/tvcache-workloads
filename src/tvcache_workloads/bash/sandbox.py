@@ -35,6 +35,7 @@ and shell options are lost. "parked" additionally costs a running container
 per snapshot and a commit on every restore.
 """
 
+import asyncio
 import base64
 import json
 import time
@@ -47,6 +48,7 @@ from tvcache_workloads.bash.manager_client import (
     ManagerClient,
     ManagerError,
     ManagerTimeouts,
+    ManagerUnavailable,
 )
 from tvcache_workloads.bash.observation import Markers, ObservationError, extract_output
 from tvcache_workloads.bash.state import (
@@ -105,10 +107,24 @@ class SandboxConfig:
     # test, so runners can report snapshot and restore costs.
     on_event: Optional[Callable[[dict], None]] = None
     transport: object = field(default=None, repr=False)  # httpx transport for tests
+    # Contraction sets the next two; the defaults keep training's sandboxes as
+    # they always were.
+    # nice: 1-19 asks the manager to run this sandbox's processes at that
+    # niceness, so they yield the CPU to rollouts' sandboxes (0: unchanged).
+    nice: int = 0
+    # stop_retry_seconds: when /stop does not answer in time, wait this long and
+    # ask again until the manager confirms, so stop() returns only once the
+    # sandbox is gone; give up after stop_give_up_seconds. None: one attempt.
+    stop_retry_seconds: Optional[float] = None
+    stop_give_up_seconds: float = 3600.0
 
     def __post_init__(self):
         if self.snapshot_mode not in SNAPSHOT_MODES:
             raise ValueError(f"snapshot_mode must be one of {SNAPSHOT_MODES}, got {self.snapshot_mode!r}")
+        if not 0 <= self.nice <= 19:
+            raise ValueError(f"nice must be from 0 to 19, got {self.nice!r}")
+        if self.stop_retry_seconds is not None and self.stop_retry_seconds < 0:
+            raise ValueError(f"stop_retry_seconds must be at least 0, got {self.stop_retry_seconds!r}")
 
 
 def tb_task_name(task_name: str) -> str:
@@ -166,10 +182,10 @@ class TerminalBenchSandbox(Sandbox):
         client = self._client()
         handle = self.env_id
         if handle is None:
-            self.env_id = await client.start(tb_task_name(self.task_name))
+            self.env_id = await client.start(tb_task_name(self.task_name), nice=self.config.nice)
             self._emit("start", started, env_id=self.env_id)
         elif is_cold_handle(handle):
-            self.env_id = await client.restore(handle[len(COLD_PREFIX) :])
+            self.env_id = await client.restore(handle[len(COLD_PREFIX) :], nice=self.config.nice)
             self._emit("restore", started, handle=handle, env_id=self.env_id, mode="cold")
         elif is_parked_handle(handle):
             self.env_id = await client.fork(handle[len(PARKED_PREFIX) :])
@@ -262,10 +278,37 @@ class TerminalBenchSandbox(Sandbox):
             return
         started = time.perf_counter()
         client = self._client()
+        attempts = 1
         if is_cold_handle(self.env_id):
             await client.delete_snapshot(self.env_id[len(COLD_PREFIX) :])
         elif is_parked_handle(self.env_id):
-            await client.stop(self.env_id[len(PARKED_PREFIX) :])
+            attempts = await self._stop_terminal(client, self.env_id[len(PARKED_PREFIX) :])
         else:
-            await client.stop(self.env_id)
-        self._emit("stop", started, env_id=self.env_id)
+            attempts = await self._stop_terminal(client, self.env_id)
+        self._emit("stop", started, env_id=self.env_id, attempts=attempts)
+
+    async def _stop_terminal(self, client: ManagerClient, terminal_id: str) -> int:
+        """Stops a running terminal and returns how many /stop requests it took.
+
+        With stop_retry_seconds set, a /stop that times out is asked again
+        until the manager answers. The manager finishes a stop even after the
+        client gave up, so after a timeout its 500 for an unknown id means an
+        earlier request already stopped the terminal.
+        """
+        retry = self.config.stop_retry_seconds
+        deadline = time.monotonic() + self.config.stop_give_up_seconds
+        attempts, timed_out = 0, False
+        while True:
+            attempts += 1
+            try:
+                await client.stop(terminal_id)
+                return attempts
+            except ManagerUnavailable:
+                if retry is None or time.monotonic() + retry >= deadline:
+                    raise
+                timed_out = True
+                await asyncio.sleep(retry)
+            except ManagerError as error:
+                if timed_out and error.status == 500:
+                    return attempts
+                raise
