@@ -172,6 +172,27 @@ class Control:
         self.log("closed", **self.bank.stats)
 
 
+class DeferringSandboxManager(SandboxManager):
+    """Drains the cache's reclaimable sandboxes like SandboxManager but deletes
+    none of them: it appends their ids to a file. Snapshots are small and the
+    node's image store goes away with the job, while a delete during training
+    competes with rollouts' snapshots for podman's storage lock."""
+
+    def __init__(self, record: Path, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.record = record
+        self.deferred = 0
+
+    async def drain_once(self):
+        sandboxes = await self.client.drain_reclaimable_sandboxes()
+        if sandboxes:
+            self.deferred += len(sandboxes)
+            with self.record.open("a") as handle:
+                for sandbox in sandboxes:
+                    handle.write(json.dumps({"task": sandbox.task_id, "sandbox": sandbox.sandbox_id}) + "\n")
+        return sandboxes
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dump-dir", type=Path, required=True)
@@ -180,6 +201,9 @@ async def main() -> None:
     parser.add_argument("--manager-url", default="http://127.0.0.1:9901")
     parser.add_argument("--interval", type=float, default=600.0, help="seconds between dumps")
     parser.add_argument("--drain-interval", type=float, default=10.0)
+    parser.add_argument("--defer-deletes", type=Path, default=None,
+                        help="don't delete drained sandboxes during the run (each delete takes podman's "
+                             "storage lock, which every snapshot waits for); list them in this file instead")
     parser.add_argument("--control-port", type=int, default=None)
     parser.add_argument("--top-k", type=int, default=10, help="hot snapshots pre-forked per warm-up")
     parser.add_argument("--roots-per-task", type=int, default=4, help="warm roots per task (= rollouts)")
@@ -192,7 +216,8 @@ async def main() -> None:
         loop.add_signal_handler(sig, stop.set)
 
     sandbox = TerminalBenchSandbox.with_config(SandboxConfig(manager_url=args.manager_url))
-    manager = SandboxManager(sandbox, host=args.host, port=args.port)
+    manager = (DeferringSandboxManager(args.defer_deletes, sandbox, host=args.host, port=args.port)
+               if args.defer_deletes is not None else SandboxManager(sandbox, host=args.host, port=args.port))
     drainer = asyncio.create_task(manager.run_drain_loop(args.drain_interval, stop))
     control = server = None
     if args.control_port is not None:

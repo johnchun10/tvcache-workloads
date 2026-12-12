@@ -79,6 +79,9 @@ class CacheSettings:
     contraction_port: int = 0
     # The coordinator's host, when it runs on a node of its own; "" = cache_host.
     contraction_host: str = ""
+    # Contraction's book of read-only command shapes (noop_shapes.py); set =
+    # skip the snapshot after a command of such a shape. "" = never skip.
+    noop_shapes: str = ""
     # The fork bank's control port (bash/control.py, served by the sidecar);
     # set = a fresh or forked sandbox is taken ready-made from its shelf.
     control_port: Optional[int] = None
@@ -107,6 +110,7 @@ class CacheSettings:
             "embed_port": get("embed_port", "TVCACHE_EMBED_PORT", int),
             "contraction_port": get("contraction_port", "TVCACHE_CONTRACTION_PORT", int),
             "contraction_host": get("contraction_host", "TVCACHE_CONTRACTION_HOST"),
+            "noop_shapes": get("noop_shapes", "TVCACHE_NOOP_SHAPES"),
             "control_port": get("control_port", "TVCACHE_CONTROL_PORT", int),
         }
         return CacheSettings(**{k: v for k, v in values.items() if v is not None})
@@ -248,6 +252,10 @@ def make_session(task: str, settings: CacheSettings) -> RolloutSession:
         # predates embeddings.
         use_embedder(settings.embedder, settings.embed_port)
         extra["embed_tool_calls"] = True
+    if settings.noop_shapes:
+        from tvcache_workloads.bash.noop_shapes import snapshot_filter
+
+        extra["snapshot_filter"] = snapshot_filter(settings.noop_shapes)
     executor = TvcacheToolExecutor(
         sandbox, BashToolCall, settings.cache_task_id(task),
         host=settings.cache_host, port=settings.cache_port, **extra,

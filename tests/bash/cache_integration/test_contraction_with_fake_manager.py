@@ -242,3 +242,78 @@ def test_a_job_applies_and_ends_before_its_sandboxes_are_stopped(cache_server, c
     ended, closed = asyncio.run(go())
     assert ended["applied"] and ended["still_live"] == 2 and ended["free_tokens"] == 1
     assert closed == {"still_live": 0, "free_tokens": 2}
+
+
+def test_contraction_learns_read_only_shapes_and_rollouts_skip_their_snapshots(cache_server, cache_task_id, tmp_path):
+    """--learn-noops end to end with a REAL server and the FakeManager: the
+    contraction job probes the state around each command it replays and books
+    `ls` (unchanged) apart from `echo >` (changed); a rollout reading that book
+    skips the snapshot after `ls` but still snapshots after `echo`, and gets
+    the same outputs as without the book."""
+    from tvcache_workloads.bash.noop_shapes import ShapeBook, make_observer, snapshot_filter
+
+    host, port = cache_server
+    fake = FakeManager()
+    Sandbox = TerminalBenchSandbox.with_config(
+        SandboxConfig(manager_url="http://fake", command_timeout_sec=5, transport=fake.transport())
+    )
+    set_embedder(KeywordEmbedder())
+    events = EventLog(tmp_path / "events.jsonl")
+    book_path = tmp_path / "noop_shapes.json"
+    book = ShapeBook()
+    observer = make_observer(book)
+
+    async def rollout(task, commands, **extra):
+        executor = TvcacheToolExecutor(
+            Sandbox, BashToolCall, task, host=host, port=port,
+            adaptive=False, fixed_threshold_seconds=1e-6, embed_tool_calls=True, **extra,
+        )
+        history, outputs = [], []
+        async with executor:
+            for command in commands:
+                history.append(BashToolCall(command))
+                outputs.append(await executor.lookup_or_execute(history))
+        return outputs, executor
+
+    async def go():
+        await rollout(cache_task_id, ["ls", "echo hi > f"])
+        await rollout(cache_task_id, ["ls", "echo hi > /app/f"])  # a similar sibling under ["ls"]
+        coordinator = Coordinator(
+            Contractor(Sandbox, BashToolCall, 0.9, 4, host=host, port=port, timeout=10,
+                       restore_snapshots=False, observer=observer,
+                       on_summary=lambda task, summary: book.save(book_path)),
+            events, grace_seconds=0,
+        )
+        try:
+            hold = await coordinator.acquire(cache_task_id)
+            await coordinator.release(cache_task_id, hold)
+            for _ in range(200):
+                if book_path.exists():
+                    break
+                await asyncio.sleep(0.1)
+        finally:
+            await coordinator.close()
+        await release_task_snapshots(cache_task_id, Sandbox, host=host, port=port)
+
+        commands = ["ls", "cat f", "echo x > g", "ls"]
+        before = len(fake.calls("/snapshot"))
+        plain, _ = await rollout(cache_task_id + "-plain", commands)
+        plain_snapshots = len(fake.calls("/snapshot")) - before
+        before = len(fake.calls("/snapshot"))
+        skipping, executor = await rollout(cache_task_id + "-skip", commands,
+                                           snapshot_filter=snapshot_filter(str(book_path)))
+        skip_snapshots = len(fake.calls("/snapshot")) - before
+        for task in (cache_task_id + "-plain", cache_task_id + "-skip"):
+            await release_task_snapshots(task, Sandbox, host=host, port=port)
+        return plain, plain_snapshots, skipping, skip_snapshots, executor.skipped_snapshots
+
+    plain, plain_snapshots, skipping, skip_snapshots, skipped = asyncio.run(go())
+
+    assert book.counts["ls"][0] >= 1 and book.counts["ls"][1] == 0
+    assert book.counts["echo >"][1] >= 1
+    assert observer.probes >= 2 and observer.recorded >= 2
+    assert skipping == plain  # skipping a snapshot never changes an output
+    # `ls` needs MIN_UNCHANGED observations: two replays of ["ls", ...] give them
+    assert "ls" in book.to_json()["read_only"]
+    assert skipped == 2 and skip_snapshots == plain_snapshots - 2  # both `ls`, and nothing else
+    assert fake.terminals == {}
