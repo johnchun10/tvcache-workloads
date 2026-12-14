@@ -21,6 +21,8 @@ expires after --lease seconds. Tasks the state check found not comparable
 
 Every decision is appended to the events file with a timestamp:
   pause / resume   a task's contraction stopped for rollouts / started
+  wait             a rollout waited wait_s seconds (>= 0.05) for its task's
+                   job to stop before its first command
   groups           one sibling listing: how many similar pairs the server found
   apply            one group applied: how many classes were merged
   job_end          a job's totals (comparisons, merges, restores, replays)
@@ -110,7 +112,11 @@ class Coordinator:
         if task in self.running:
             self.running.discard(task)
             self.events.write("pause", task)
+        started = self.clock()
         await self.contractor.stop(task)
+        waited = self.clock() - started
+        if waited >= 0.05:  # the rollout's first command was held up this long
+            self.events.write("wait", task, wait_s=round(waited, 3))
         return hold
 
     async def release(self, task: str, hold: str) -> None:
@@ -275,7 +281,8 @@ def summarize(events_path: Path, buckets: int = 20) -> dict:
     """Totals of an events file, plus cumulative counts over time."""
     records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()]
     totals = {"similar_pairs_listed": 0, "comparisons": 0, "merged_classes": 0, "merged_nodes": 0,
-              "restores": 0, "replays": 0, "unavailable": 0, "jobs": 0, "pauses": 0}
+              "restores": 0, "replays": 0, "unavailable": 0, "jobs": 0, "pauses": 0,
+              "rollout_waits": 0, "rollout_wait_s": 0.0, "longest_rollout_wait_s": 0.0}
     per_task: Dict[str, Dict[str, int]] = {}
     span = max((r["elapsed"] for r in records), default=0.0)
     width = span / buckets if span else 1.0
@@ -302,6 +309,10 @@ def summarize(events_path: Path, buckets: int = 20) -> dict:
                 add(record, key, record[key])
         elif record["event"] == "pause":
             add(record, "pauses", 1)
+        elif record["event"] == "wait":
+            add(record, "rollout_waits", 1)
+            add(record, "rollout_wait_s", record["wait_s"])
+            totals["longest_rollout_wait_s"] = max(totals["longest_rollout_wait_s"], record["wait_s"])
     return {"seconds": round(span, 1), "totals": totals, "per_task": per_task, "over_time": timeline}
 
 
@@ -331,18 +342,30 @@ async def serve(args: argparse.Namespace) -> None:
     events = EventLog(args.events)
     instrument(events)
     sandbox = TerminalBenchSandbox.with_config(
-        SandboxConfig(manager_url=args.manager_url, snapshot_mode=args.snapshot_mode, on_event=live_counter(events))
+        SandboxConfig(
+            manager_url=args.manager_url, snapshot_mode=args.snapshot_mode, on_event=live_counter(events),
+            # Rollouts' sandboxes come first on the CPU, and a sandbox counts
+            # against the budget until the manager has really stopped it.
+            nice=args.sandbox_nice, stop_retry_seconds=args.stop_retry_seconds,
+        )
     )
     extra = {}
     if "on_summary" in inspect.signature(Contractor).parameters:  # newer tvclient
         extra["on_summary"] = lambda task, summary: events.write("round", task, **dataclasses.asdict(summary))
+    if args.fresh_starts:
+        # A manager on another node has none of the rollouts' snapshots: build
+        # every sandbox from a fresh start and replay its path instead.
+        if "restore_snapshots" not in inspect.signature(Contractor).parameters:
+            raise SystemExit("--fresh-starts needs a tvclient whose Contractor takes restore_snapshots")
+        extra["restore_snapshots"] = False
     contractor = Contractor(
         sandbox, BashToolCall, args.threshold, args.max_sandboxes,
         host=args.cache_host, port=args.cache_port, timeout=args.cache_timeout, **extra,
     )
     skip = frozenset(task for task, learned in load_calibration().items() if not learned.get("comparable", True))
     coordinator = Coordinator(contractor, events, args.grace, args.lease, skip)
-    events.write("serve", threshold=args.threshold, max_sandboxes=args.max_sandboxes, skip=sorted(skip))
+    events.write("serve", threshold=args.threshold, max_sandboxes=args.max_sandboxes, skip=sorted(skip),
+                 manager_url=args.manager_url, fresh_starts=args.fresh_starts, sandbox_nice=args.sandbox_nice)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -368,12 +391,19 @@ def main() -> None:
     run = commands.add_parser("serve", help="run the coordinator until SIGTERM")
     run.add_argument("--threshold", type=float, required=True, help="similarity threshold, -1 to 1")
     run.add_argument("--max-sandboxes", type=int, default=32, help="live sandboxes all contraction jobs share")
+    run.add_argument("--sandbox-nice", type=int, default=19,
+                     help="niceness of contraction's sandboxes (0-19), so rollouts' sandboxes get the CPU first")
+    run.add_argument("--stop-retry-seconds", type=float, default=30.0,
+                     help="ask the manager again this often when a sandbox's /stop times out")
     run.add_argument("--host", default="127.0.0.1")
     run.add_argument("--port", type=int, default=int(os.environ.get("TVCACHE_CONTRACTION_PORT") or DEFAULT_PORT))
     run.add_argument("--cache-host", default=os.environ.get("TVCACHE_HOST", "127.0.0.1"))
     run.add_argument("--cache-port", type=int, default=int(os.environ.get("TVCACHE_PORT") or 7878))
     run.add_argument("--cache-timeout", type=float, default=30.0)
     run.add_argument("--manager-url", default=os.environ.get("TVCACHE_MANAGER_URL", DEFAULT_MANAGER_URL))
+    run.add_argument("--fresh-starts", action="store_true",
+                     help="never restore the cache's snapshots: start each sandbox fresh and replay its path "
+                          "(for a manager on its own node, which the snapshots are not on)")
     run.add_argument("--snapshot-mode", default=os.environ.get("TVCACHE_SNAPSHOT_MODE") or "cold")
     run.add_argument("--grace", type=float, default=2.0, help="seconds a task must be free before contracting")
     run.add_argument("--lease", type=float, default=5400.0, help="seconds after which a rollout's hold expires")

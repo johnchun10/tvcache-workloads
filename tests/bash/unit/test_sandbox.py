@@ -20,6 +20,7 @@ from tvcache_workloads.bash import (
     BashToolCall,
     CommandTimeout,
     ManagerError,
+    ManagerUnavailable,
     SandboxConfig,
     SnapshotContractError,
     TerminalBenchSandbox,
@@ -267,6 +268,84 @@ def test_stop_without_env_is_a_noop(Sandbox, fake):
 def test_stop_of_unknown_id_raises(Sandbox):
     with pytest.raises(ManagerError):
         run(Sandbox(task_name="hello-world", env_id="term_gone").stop())
+
+
+def retrying(fake, events, **overrides):
+    config = dict(manager_url="http://fake", transport=fake.transport(), on_event=events.append,
+                  stop_retry_seconds=0.0)
+    return TerminalBenchSandbox.with_config(SandboxConfig(**{**config, **overrides}))
+
+
+def test_stop_that_times_out_is_asked_again_until_the_terminal_is_gone(fake, events):
+    # The manager finishes the first stop after the client gave up; the second
+    # /stop then finds no such terminal, which means the stop is done.
+    fake.late["/stop"] = 1
+
+    async def scenario():
+        sandbox = await started(retrying(fake, events))
+        await sandbox.stop()
+
+    run(scenario())
+    assert fake.terminals == {}
+    assert len(fake.calls("/stop")) == 2
+    assert [e["attempts"] for e in events if e["op"] == "stop"] == [2]
+
+
+def test_stop_keeps_asking_while_the_manager_stays_slow(fake, events):
+    fake.late["/stop"] = 3
+
+    async def scenario():
+        await (await started(retrying(fake, events))).stop()
+
+    run(scenario())
+    assert len(fake.calls("/stop")) == 4 and fake.terminals == {}
+
+
+def test_stop_gives_up_after_stop_give_up_seconds(fake, events):
+    fake.late["/stop"] = 1
+
+    async def scenario():
+        await (await started(retrying(fake, events, stop_give_up_seconds=0.0))).stop()
+
+    with pytest.raises(ManagerUnavailable):
+        run(scenario())
+    assert len(fake.calls("/stop")) == 1
+
+
+def test_stop_without_retry_raises_on_a_timeout_as_before(fake, events):
+    fake.late["/stop"] = 1
+    Sandbox = TerminalBenchSandbox.with_config(SandboxConfig(manager_url="http://fake", transport=fake.transport()))
+
+    async def scenario():
+        await (await started(Sandbox)).stop()
+
+    with pytest.raises(ManagerUnavailable):
+        run(scenario())
+    assert len(fake.calls("/stop")) == 1
+
+
+def test_stop_with_retry_still_raises_for_an_unknown_id_on_the_first_try(fake, events):
+    with pytest.raises(ManagerError):
+        run(retrying(fake, events)(task_name="hello-world", env_id="term_gone").stop())
+
+
+def test_nice_is_sent_on_start_and_restore_only_when_set(fake, events):
+    async def scenario(Sandbox):
+        live = await started(Sandbox)
+        handle = await live.fork()
+        restored = Sandbox(task_name="hello-world", env_id=handle.get_id())
+        await restored.start()
+
+    run(scenario(TerminalBenchSandbox.with_config(SandboxConfig(manager_url="http://fake", transport=fake.transport()))))
+    assert all("nice" not in c for c in fake.calls("/start") + fake.calls("/restore"))
+    run(scenario(retrying(fake, events, nice=19)))
+    assert [c.get("nice") for c in fake.calls("/start")] == [None, 19]
+    assert [c.get("nice") for c in fake.calls("/restore")] == [None, 19]
+
+
+def test_nice_outside_0_to_19_is_rejected():
+    with pytest.raises(ValueError):
+        SandboxConfig(nice=20)
 
 
 def test_test_tool_call_routes_to_test_endpoint(Sandbox, fake):

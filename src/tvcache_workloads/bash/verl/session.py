@@ -77,6 +77,8 @@ class CacheSettings:
     # The contraction coordinator's control port (contraction.py); 0 = no
     # contraction, so rollouts never wait for it.
     contraction_port: int = 0
+    # The coordinator's host, when it runs on a node of its own; "" = cache_host.
+    contraction_host: str = ""
     # The fork bank's control port (bash/control.py, served by the sidecar);
     # set = a fresh or forked sandbox is taken ready-made from its shelf.
     control_port: Optional[int] = None
@@ -104,6 +106,7 @@ class CacheSettings:
             "embedder": get("embedder", "TVCACHE_EMBEDDER"),
             "embed_port": get("embed_port", "TVCACHE_EMBED_PORT", int),
             "contraction_port": get("contraction_port", "TVCACHE_CONTRACTION_PORT", int),
+            "contraction_host": get("contraction_host", "TVCACHE_CONTRACTION_HOST"),
             "control_port": get("control_port", "TVCACHE_CONTROL_PORT", int),
         }
         return CacheSettings(**{k: v for k, v in values.items() if v is not None})
@@ -255,7 +258,8 @@ def make_session(task: str, settings: CacheSettings) -> RolloutSession:
     executor.rollout_id = uuid.uuid4().hex
     if settings.control_port:
         executor.set_fork_bank(_remote_fork_bank())
-    gate = ContractionGate(settings.cache_host, settings.contraction_port) if settings.contraction_port else None
+    gate = (ContractionGate(settings.contraction_host or settings.cache_host, settings.contraction_port)
+            if settings.contraction_port else None)
     return RolloutSession(task, executor, gate=gate, cache_task=settings.cache_task_id(task))
 
 

@@ -19,6 +19,10 @@
 #                       <run>-compare.md (one mode: --cache none|tvcache|contraction)
 #   --split N --total M train M steps in parts of N, one job per part, each
 #                       resuming from the previous part's checkpoint
+#   --contraction-node  with --cache contraction: a third node, a whole CPU
+#                       node, runs contraction with its own manager, so the
+#                       first CPU node runs only what a TVCache run does
+#                       (train_pilot.sh ROLE=contractor)
 # Every other flag is a run.sh flag (--threshold, --epochs, --top-k, ...).
 #
 # From the environment:
@@ -42,11 +46,16 @@ while [[ $# -gt 0 ]]; do
     --cache)  need "$@"; if [[ "$2" == all ]]; then CACHES="none tvcache contraction"; else RUN_ARGS+=("$1" "$2"); fi; shift 2 ;;
     --split)  need "$@"; SPLIT="$2"; shift 2 ;;
     --total)  need "$@"; TOTAL="$2"; shift 2 ;;
+    --contraction-node) export CONTRACTION_NODE=1; shift ;;
     *)        RUN_ARGS+=("$1"); shift ;;
   esac
 done
 [[ "$SPLIT$TOTAL" =~ ^[0-9]*$ ]] || { echo "--split and --total take a number of steps" >&2; exit 2; }
 [[ -z "$SPLIT" || -n "$TOTAL" ]] || { echo "--split needs --total (all steps)" >&2; exit 2; }
+if [[ "${CONTRACTION_NODE:-0}" == 1 ]]; then
+  export CONTRACTION_NODE
+  [[ -z "$CACHES" ]] || { echo "--contraction-node takes --cache contraction, not --cache all" >&2; exit 2; }
+fi
 [[ -z "$TIME" || "$TIME" =~ ^[0-9]+:[0-9]{2}:[0-9]{2}$ ]] || { echo "--time must look like hh:mm:ss (got '$TIME')" >&2; exit 2; }
 # The model's training state (about 80 GB) needs 160 GB of GPU memory with
 # room for the rollouts: two 80 GB GPUs or four 40 GB ones (ISSUES.md #35).
@@ -60,6 +69,8 @@ settings="$(bash "$HERE/run.sh" "$PRESET" ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} --dry-
 # What tvverify's job needs to know: is it on, and which cache does a single-mode run use
 VERIFY_ON=0; [[ "$settings" == *"tvverify on"* ]] && VERIFY_ON=1
 ONE_CACHE="$(sed -n 's/^  cache: \([a-z]*\).*/\1/p' <<<"$settings")"
+[[ "${CONTRACTION_NODE:-0}" != 1 || "$ONE_CACHE" == contraction ]] ||
+  { echo "--contraction-node needs --cache contraction (got '$ONE_CACHE')" >&2; exit 2; }
 VERIFY_TIME="${VERIFY_TIME:-}"
 [[ -z "$VERIFY_TIME" || "$VERIFY_TIME" =~ ^[0-9]+:[0-9]{2}:[0-9]{2}$ ]] || { echo "VERIFY_TIME must look like hh:mm:ss (got '$VERIFY_TIME')" >&2; exit 2; }
 tools="${TVROOT:-$SCRATCH/tvcache}/bin"
@@ -71,10 +82,16 @@ mkdir -p "$SLURM_LOGS"
 SCRIPT="$HERE/hetjob.sbatch"
 edits=()
 [[ -z "$TIME" ]] || edits+=(-e "s/-t 05:00:00/-t $TIME/")
+# A third component, a whole CPU node for contraction (ROLE=contractor),
+# after the GPU one so the server and client keep components 0 and 1.
+[[ "${CONTRACTION_NODE:-0}" != 1 ]] || edits+=(-e '/^#SBATCH -C gpu/a\
+#SBATCH hetjob\
+#SBATCH -A m4999 -q regular -t '"${TIME:-05:00:00}"'\
+#SBATCH -C cpu -N 1')
 # A whole 40 GB node for the GPU component, in place of its two #SBATCH lines.
 [[ "$GPU_NODE" != full ]] || edits+=(-e 's/^\(#SBATCH -A .*\) -q shared /\1 -q regular /' -e 's/^#SBATCH -C gpu&hbm80g .*$/#SBATCH -C gpu -N 1 -G 4/')
 if (( ${#edits[@]} )); then
-  SCRIPT="$SLURM_LOGS/hetjob-$GPU_NODE${TIME:+-${TIME//:/}}.sbatch"
+  SCRIPT="$SLURM_LOGS/hetjob-$GPU_NODE${TIME:+-${TIME//:/}}$([[ "${CONTRACTION_NODE:-0}" == 1 ]] && echo -cnode).sbatch"
   sed "${edits[@]}" "$HERE/hetjob.sbatch" > "$SCRIPT"
 fi
 VERIFY_SCRIPT="$HERE/verify.sbatch"

@@ -33,6 +33,14 @@
 #   client  GPU node: veRL and, with contraction, the embedding service. It
 #           waits for $RUN/server.ready (the server's hostname) and sends
 #           cache, manager and control traffic there.
+#   contractor  with CONTRACTION_NODE=1, a second CPU node for contraction
+#           alone: its own podman and manager, and the coordinator, which
+#           builds every sandbox from a fresh start and replays its path (the
+#           snapshots stay on the server). The server then starts no
+#           coordinator; the client waits for $RUN/contraction.ready (this
+#           node's hostname) and rollouts hold tasks there. Nothing about the
+#           rollouts' side changes, so the server node runs exactly what a
+#           CACHE=tvcache run does, plus the cache's merges.
 # server and client share one RUN (on scratch) and are started together by
 # hetjob.sbatch. The handshake files are $RUN/server.ready and $RUN/client.done
 # (veRL's exit status; hetjob.sbatch writes it too, in case the client dies
@@ -41,7 +49,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/env.sh"
 
-ROLE="${ROLE:-all}"                    # all | server | client
+ROLE="${ROLE:-all}"                    # all | server | client | contractor
 MODE="${MODE:-train}"                  # sample | train | prebuild (build the task images and exit)
 EPOCHS="${EPOCHS:-5}"
 TOTAL_STEPS="${TOTAL_STEPS:-}"         # stop early after this many steps (empty = all epochs)
@@ -65,6 +73,7 @@ CHECK_NODES="${CHECK_NODES:-8}"        # tvverify nodes replayed per task (verif
 THRESHOLD="${THRESHOLD:-0.9}"          # contraction: similarity threshold
 EMBEDDER="${EMBEDDER:-minilm}"         # contraction: minilm | embeddinggemma2 | a sentence-transformers model name
 BUDGET="${BUDGET:-32}"                 # contraction: live sandboxes all jobs share
+CONTRACTION_NODE="${CONTRACTION_NODE:-0}" # contraction: 1 = on a CPU node of its own (ROLE=contractor; submit_hetjob.sh)
 RECORD="${RECORD:-0}"                  # 1 = a recording for replay.py: CACHE=tvcache, trace with a state digest after every command
 FORK_BANK="${FORK_BANK:-1}"            # TVCache's prewarming: warm roots for the next batch, pre-forked hot snapshots
 TOP_K="${TOP_K:-10}"                   # fork bank: hot snapshots pre-forked per batch
@@ -73,7 +82,10 @@ TASK_SOURCES="${TASK_SOURCES:-$TVROOT/container-manager-public/tasks_easy_networ
 RUN="${RUN:-$TVROOT/runs/$(date +%Y%m%d-%H%M%S)-${RUN_LABEL:-$MODE-$CACHE}}"
 WORKLOADS="$TVROOT/tvcache-workloads"
 VERL_PKG="$WORKLOADS/src/tvcache_workloads/bash/verl"
-case "$ROLE" in all|server|client) ;; *) echo "ROLE must be all, server or client, not '$ROLE'" >&2; exit 2 ;; esac
+case "$ROLE" in all|server|client|contractor) ;; *) echo "ROLE must be all, server, client or contractor, not '$ROLE'" >&2; exit 2 ;; esac
+[[ "$CONTRACTION_NODE" == 0 || ( "$CACHE" == contraction && "$ROLE" != all ) ]] || {
+  echo "CONTRACTION_NODE=1 needs CACHE=contraction and a two-node job (submit_hetjob.sh)" >&2; exit 2; }
+[[ "$ROLE" != contractor || "$CONTRACTION_NODE" == 1 ]] || { echo "ROLE=contractor needs CONTRACTION_NODE=1" >&2; exit 2; }
 [[ "$MODE" != prebuild || "$ROLE" == all ]] || { echo "MODE=prebuild runs with ROLE=all" >&2; exit 2; }
 mkdir -p "$RUN/logs"
 
@@ -91,6 +103,18 @@ if [[ "${STAGE_ENV:-1}" == 1 && -f "$TVROOT/verl-env.tar" && "$VERL_PY" == "$TVR
     echo "staged verl-env into $stage in $(( SECONDS - started )) s" | tee -a "$RUN/logs/run.txt"
   fi
   export VERL_PY="$stage/verl-env/bin/python"
+fi
+# The same for the embedding service's env (pack_embed_env.sh), on the node
+# that runs it: from $SCRATCH its imports took over 15 min (job 62899458).
+if [[ "${STAGE_ENV:-1}" == 1 && "$CACHE" == contraction && ( "$ROLE" == client || "$ROLE" == all ) && -f "$TVROOT/embed-env.tar" \
+      && "$EMBED_PY" == "$TVROOT/embed-env/bin/python" ]]; then
+  stage="/tmp/$USER-embed"
+  if [[ ! -x "$stage/embed-env/bin/python" ]]; then
+    started=$SECONDS
+    mkdir -p "$stage.tmp" && tar -xf "$TVROOT/embed-env.tar" -C "$stage.tmp" && mv "$stage.tmp" "$stage"
+    echo "staged embed-env into $stage in $(( SECONDS - started )) s" | tee -a "$RUN/logs/run.txt"
+  fi
+  export EMBED_PY="$stage/embed-env/bin/python"
 fi
 export TVCACHE_NAMESPACE="$(basename "$RUN")"   # a fresh trie per run
 export TVCACHE_COMMAND_TIMEOUT="$COMMAND_TIMEOUT"
@@ -110,7 +134,7 @@ if [[ "$VERIFY" == 1 && "$TVCACHE_USE_CACHE" == 1 && -f "$(variant_dir)/tvclient
   export TVCACHE_TRACE_DIR="$RUN/trace"
 else
   export TVCACHE_TRACE_DIR=""
-  if [[ "$TVCACHE_USE_CACHE" == 1 && "$MODE" == train && "$ROLE" != client ]]; then
+  if [[ "$TVCACHE_USE_CACHE" == 1 && "$MODE" == train && ( "$ROLE" == server || "$ROLE" == all ) ]]; then
     echo "metrics: no trace (tvverify is off), so report.md will have no hit rates or call times" | tee -a "$RUN/logs/run.txt"
   fi
 fi
@@ -120,7 +144,7 @@ if [[ "$CACHE" == contraction && ! -f "$(variant_dir)/tvclient/tvclient/contract
 fi
 [[ "$TVCACHE_USE_CACHE" == 0 || "$ROLE" == client || -x "$(variant_dir)/tvcache-rust/target/release/tvcache" || "$MODE" == prebuild ]] || {
   echo "no cache server at $(variant_dir)/tvcache-rust/target/release/tvcache; run setup.sh" >&2; exit 1; }
-[[ "$CACHE" != contraction || "$ROLE" == server || "$MODE" == prebuild || -x "$EMBED_PY" ]] || {
+[[ "$CACHE" != contraction || "$ROLE" == server || "$ROLE" == contractor || "$MODE" == prebuild || -x "$EMBED_PY" ]] || {
   echo "no embedding environment at $EMBED_PY; run setup.sh" >&2; exit 1; }
 # The fork bank needs a tvclient whose ForkBank can follow the batches
 # (set_tasks) and be served to other processes.
@@ -130,7 +154,7 @@ elif [[ "$FORK_BANK" == 1 ]] && ! grep -q "def set_tasks" "$(variant_dir)/tvclie
   echo "fork bank: off ($(variant_dir)/tvclient has no ForkBank.set_tasks)" | tee -a "$RUN/logs/run.txt"
   FORK_BANK=0
 fi
-if [[ "$FORK_BANK" != 1 && "$TVCACHE_USE_CACHE" == 1 && "$MODE" == train && "$ROLE" != client ]]; then
+if [[ "$FORK_BANK" != 1 && "$TVCACHE_USE_CACHE" == 1 && "$MODE" == train && ( "$ROLE" == server || "$ROLE" == all ) ]]; then
   echo "metrics: the fork bank is off, so the cache metrics in report.md will not be split by epoch" | tee -a "$RUN/logs/run.txt"
 fi
 if [[ "$FORK_BANK" == 1 ]]; then
@@ -157,7 +181,7 @@ fi
 # one directory both the dataset builder and the container manager read. Only
 # the node running the manager copies; the client reads it after server.ready.
 EXCLUDE_TASKS="${EXCLUDE_TASKS-fix-git accelerate-maximal-square}"
-if [[ -n "$TASKS" && "$ROLE" == client ]]; then
+if [[ -n "$TASKS" && ( "$ROLE" == client || "$ROLE" == contractor ) ]]; then
   export TASKS_ROOT="$RUN/tasks"
   EXCLUDE_TASKS=""
 elif [[ -n "$TASKS" ]]; then
@@ -173,7 +197,7 @@ elif [[ -n "$TASKS" ]]; then
   export TASKS_ROOT="$RUN/tasks"
   EXCLUDE_TASKS=""
 fi
-if [[ -n "$TASKS" && "$ROLE" == client ]]; then
+if [[ -n "$TASKS" && ( "$ROLE" == client || "$ROLE" == contractor ) ]]; then
   TASK_NAMES="$TASKS"
 else
   TASK_NAMES="$(cd "$TASKS_ROOT" && for d in */; do d="${d%/}"; if [[ -f "$d/task.yaml" && " $EXCLUDE_TASKS " != *" $d "* ]]; then printf '%s ' "$d"; fi; done)"
@@ -188,8 +212,8 @@ fi
   echo "model $(basename "$MODEL"), thinking $THINKING, temperature $TEMPERATURE, GPUs $N_GPUS"
   echo "tasks ($(echo $TASK_NAMES | wc -w | tr -d ' ')): $TASK_NAMES"
 } | tee -a "$RUN/logs/run.txt"
-if [[ "$ROLE" != client ]]; then
-  for name in PRESET MODE CACHE RECORD TVCACHE_VARIANT THRESHOLD EMBEDDER BUDGET FORK_BANK TOP_K EPOCHS ROLLOUTS BATCH MAX_TOKENS \
+if [[ ( "$ROLE" == server || "$ROLE" == all ) ]]; then
+  for name in PRESET MODE CACHE RECORD TVCACHE_VARIANT THRESHOLD EMBEDDER BUDGET CONTRACTION_NODE FORK_BANK TOP_K EPOCHS ROLLOUTS BATCH MAX_TOKENS \
               MAX_TURNS COMMAND_TIMEOUT VERIFY CHECK_NODES N_GPUS MODEL THINKING TEMPERATURE SEED TASKS_ROOT TASK_NAMES TVCACHE_SNAPSHOT_THRESHOLD \
               TVCACHE_STATE_ROOTS TVCACHE_STATE_PACKAGES; do
     printf '%s=%q\n' "$name" "${!name-}"
@@ -213,29 +237,33 @@ trap cleanup EXIT
 #    containers.csv: memory per running container, where podman can report it
 #    (podman-hpc gives every container the same value; ISSUES.md #25).
 #    The client role has no containers; its memory goes to memory-client.csv.
+#    The contractor's files end in -contraction (memory-contraction.csv, ...).
 CGROUP_MEM="/sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup 2>/dev/null || true)/memory.current"
 if [[ "$ROLE" == client ]]; then
   (set +eu; echo "time,cgroup_mem_gb"
    while true; do echo "$(date +%FT%T),$(awk '{printf "%.1f", $1/2^30}' "$CGROUP_MEM" 2>/dev/null || echo NA)"; sleep 60; done
   ) > "$RUN/logs/memory-client.csv" 2>/dev/null & PIDS+=($!)
 else
+  NODE_LOGS=""; [[ "$ROLE" == contractor ]] && NODE_LOGS="-contraction"
+  COUNT_CONTRACTION=1; [[ "$ROLE" == server && "$CONTRACTION_NODE" == 1 ]] && COUNT_CONTRACTION=0   # none of them here
   GRAPHROOT="$($CONTAINER_CLI info --format '{{.Store.GraphRoot}}' 2>/dev/null || echo /tmp)"
   (set +eu; echo "time,cgroup_mem_gb,graphroot_gb,containers,images,sandboxes,contraction_sandboxes,sandbox_mem_gb"
    while true; do
      mem=$(awk '{printf "%.1f", $1/2^30}' "$CGROUP_MEM" 2>/dev/null || echo NA)
      root=$(du -s --block-size=1G "$GRAPHROOT" 2>/dev/null | cut -f1)
      sandboxes=$($CONTAINER_CLI ps --format '{{index .Labels "com.docker.compose.project"}}' 2>/dev/null | sort -u | grep -c .)
-     contracting=$(grep '"event": "live"' "$RUN/contraction/events.jsonl" 2>/dev/null | tail -n 1 | sed -n 's/.*"sandboxes": \([0-9]*\).*/\1/p')
+     contracting=""
+     [[ "$COUNT_CONTRACTION" == 1 ]] && contracting=$(grep '"event": "live"' "$RUN/contraction/events.jsonl" 2>/dev/null | tail -n 1 | sed -n 's/.*"sandboxes": \([0-9]*\).*/\1/p')
      sandbox_mem=$("$VERL_PY" "$HERE/sandbox_memory.py" 2>/dev/null || echo NA)
      echo "$(date +%FT%T),$mem,${root:-NA},$($CONTAINER_CLI ps -q 2>/dev/null | wc -l),$($CONTAINER_CLI images -q 2>/dev/null | wc -l),$sandboxes,${contracting:-0},${sandbox_mem:-NA}"
      sleep 60
-   done) > "$RUN/logs/memory.csv" 2>/dev/null & PIDS+=($!)
+   done) > "$RUN/logs/memory$NODE_LOGS.csv" 2>/dev/null & PIDS+=($!)
   (set +eu; echo "time,container,mem_usage"
    while true; do
      now="$(date +%FT%T)"
      $CONTAINER_CLI stats --no-stream --format '{{.Name}},{{.MemUsage}}' 2>/dev/null | sed "s/^/$now,/"
      sleep 60
-   done) > "$RUN/logs/containers.csv" 2>/dev/null & PIDS+=($!)
+   done) > "$RUN/logs/containers$NODE_LOGS.csv" 2>/dev/null & PIDS+=($!)
 fi
 
 start_services() {
@@ -286,7 +314,9 @@ start_services() {
         echo "state check: no task can be compared, so there is nothing to contract; stopping" | tee -a "$RUN/logs/run.txt"; return 1; }
     export TVCACHE_STATE_FILE="$RUN/state.json"
   fi
-  if [[ "$CACHE" == contraction ]]; then
+  if [[ "$CACHE" == contraction && "$CONTRACTION_NODE" == 1 ]]; then
+    echo "contraction: on a node of its own (ROLE=contractor); none here" | tee -a "$RUN/logs/run.txt"
+  elif [[ "$CACHE" == contraction ]]; then
     mkdir -p "$RUN/contraction"
     # 0.0.0.0: rollouts on a client node hold and release tasks here too
     "$VERL_PY" -m tvcache_workloads.bash.contraction serve --threshold "$THRESHOLD" --max-sandboxes "$BUDGET" \
@@ -310,10 +340,63 @@ connect_to_server() {
   if [[ "$TVCACHE_USE_CACHE" == 1 ]]; then wait_for_port "$TVCACHE_PORT" 60 "tvcache" "$host"; fi
   wait_for_port "$FLASK_PORT" 60 "container manager" "$host"
   if [[ -n "$TVCACHE_CONTROL_PORT" ]]; then wait_for_port "$TVCACHE_CONTROL_PORT" 60 "fork bank control port" "$host"; fi
-  if [[ -n "$TVCACHE_CONTRACTION_PORT" ]]; then wait_for_port "$TVCACHE_CONTRACTION_PORT" 60 "contraction coordinator" "$host"; fi
+  if [[ -n "$TVCACHE_CONTRACTION_PORT" && "$CONTRACTION_NODE" == 1 ]]; then
+    waited=0
+    until [[ -s "$RUN/contraction.ready" ]]; do
+      if [[ -e "$RUN/contraction.failed" ]]; then echo "contraction node failed: $(cat "$RUN/contraction.failed")" >&2; exit 1; fi
+      (( waited >= ${SERVER_WAIT:-3600} )) && { echo "no $RUN/contraction.ready after $waited s" >&2; exit 1; }
+      sleep 10; waited=$(( waited + 10 ))
+    done
+    export TVCACHE_CONTRACTION_HOST="$(cat "$RUN/contraction.ready")"
+    wait_for_port "$TVCACHE_CONTRACTION_PORT" 60 "contraction coordinator" "$TVCACHE_CONTRACTION_HOST"
+    echo "client: contraction coordinator on $TVCACHE_CONTRACTION_HOST" | tee -a "$RUN/logs/run.txt"
+  elif [[ -n "$TVCACHE_CONTRACTION_PORT" ]]; then
+    wait_for_port "$TVCACHE_CONTRACTION_PORT" 60 "contraction coordinator" "$host"
+  fi
   # A recording's rollouts take the digests, with the server's calibration.
   if [[ "$RECORD" == 1 ]]; then export TVCACHE_STATE_FILE="$RUN/state.json"; fi
   echo "client: cache $TVCACHE_HOST:$TVCACHE_PORT, manager $TVCACHE_MANAGER_URL" | tee -a "$RUN/logs/run.txt"
+}
+
+start_contractor() {
+  # ROLE=contractor: podman and a container manager of its own, then the
+  # coordinator, once the server is up (its cache server, and the state
+  # calibration it writes before server.ready). Contraction's sandboxes start
+  # fresh and replay their path (--fresh-starts): the snapshots are images on
+  # the server node, which this manager can't restore. No sandbox here
+  # competes with a rollout's, so they keep the default priority.
+  $CONTAINER_CLI system service --time=0 "unix://$PODMAN_SOCKET" > "$RUN/logs/podman-contraction.log" 2>&1 & PIDS+=($!)
+  MANAGER_REPO="$TVROOT/container-manager-public" bash "$WORKLOADS/bash/scripts/start_manager.sh" \
+    > "$RUN/logs/manager-contraction.log" 2>&1 & PIDS+=($!)
+  wait_for_port "$FLASK_PORT" "${MANAGER_WAIT:-1800}" "contraction's container manager" || return 1
+  local waited=0
+  until [[ -s "$RUN/server.ready" ]]; do
+    if [[ -e "$RUN/server.failed" ]]; then echo "server failed: $(cat "$RUN/server.failed")" >&2; return 1; fi
+    (( waited >= ${SERVER_WAIT:-3600} )) && { echo "no $RUN/server.ready after $waited s" >&2; return 1; }
+    sleep 10; waited=$(( waited + 10 ))
+  done
+  local host; host="$(cat "$RUN/server.ready")"
+  wait_for_port "$TVCACHE_PORT" 60 "tvcache" "$host" || return 1
+  export TVCACHE_HOST="$host" TVCACHE_STATE_FILE="$RUN/state.json"
+  mkdir -p "$RUN/contraction"
+  "$VERL_PY" -m tvcache_workloads.bash.contraction serve --threshold "$THRESHOLD" --max-sandboxes "$BUDGET" \
+    --host 0.0.0.0 --port "$TVCACHE_CONTRACTION_PORT" --cache-host "$host" --cache-port "$TVCACHE_PORT" \
+    --manager-url "http://127.0.0.1:$FLASK_PORT" --fresh-starts --sandbox-nice 0 \
+    --events "$RUN/contraction/events.jsonl" > "$RUN/logs/contraction.log" 2>&1 &
+  COORDINATOR=$!
+  wait_for_port "$TVCACHE_CONTRACTION_PORT" 60 "contraction coordinator" || return 1
+  echo "contractor: coordinator on $(hostname), cache $host:$TVCACHE_PORT, its own manager" | tee -a "$RUN/logs/run.txt"
+}
+
+stop_contraction() {
+  # Stops the coordinator (it finishes the merge it is applying and stops its
+  # sandboxes) and adds up what it did.
+  [[ -n "${COORDINATOR:-}" ]] || return 0
+  kill -TERM "$COORDINATOR" 2>/dev/null || true; wait "$COORDINATOR" 2>/dev/null || true
+  if [[ -s "$RUN/contraction/events.jsonl" ]]; then
+    "$VERL_PY" -m tvcache_workloads.bash.contraction summary "$RUN/contraction/events.jsonl" \
+      --json "$RUN/contraction/summary.json" | tee -a "$RUN/logs/run.txt" || true
+  fi
 }
 
 start_embedder() {
@@ -329,7 +412,7 @@ start_embedder() {
   EMBED_SERVICE=$!; PIDS+=("$EMBED_SERVICE")
   local waited=0
   until (exec 3<>"/dev/tcp/127.0.0.1/$TVCACHE_EMBED_PORT") 2>/dev/null; do
-    if ! kill -0 "$EMBED_SERVICE" 2>/dev/null || (( waited >= 900 )); then
+    if ! kill -0 "$EMBED_SERVICE" 2>/dev/null || (( waited >= 1800 )); then
       echo "embedding service ($EMBEDDER) did not start; last lines of logs/embed.log:" | tee -a "$RUN/logs/run.txt" >&2
       tail -n 5 "$RUN/logs/embed.log" | tee -a "$RUN/logs/run.txt" >&2
       exit 1
@@ -434,13 +517,14 @@ finish() {
   fi
 
   # 5. stop contraction (it finishes the merge it is applying and stops its
-  #    sandboxes), and add up what it did
-  if [[ -n "$COORDINATOR" ]]; then
-    kill -TERM "$COORDINATOR" 2>/dev/null || true; wait "$COORDINATOR" 2>/dev/null || true
-    if [[ -s "$RUN/contraction/events.jsonl" ]]; then
-      "$VERL_PY" -m tvcache_workloads.bash.contraction summary "$RUN/contraction/events.jsonl" \
-        --json "$RUN/contraction/summary.json" | tee -a "$RUN/logs/run.txt" || true
-    fi
+  #    sandboxes), and add up what it did. On a node of its own, the
+  #    contractor does that when the client is done; wait for it, so the
+  #    final dump has its last merge.
+  stop_contraction
+  if [[ "$CONTRACTION_NODE" == 1 ]]; then
+    waited=0
+    until [[ -e "$RUN/contraction.done" ]] || (( waited >= 600 )); do sleep 10; waited=$(( waited + 10 )); done
+    [[ -e "$RUN/contraction.done" ]] || echo "server: no $RUN/contraction.done after $waited s; dumping anyway" | tee -a "$RUN/logs/run.txt"
   fi
 
   # 6. final dump (the sidecar dumps once more on SIGTERM, and stops the fork
@@ -516,6 +600,16 @@ case "$ROLE" in
     VERL_STATUS="$(cat "$RUN/client.done")"
     echo "server: client done (status $VERL_STATUS)" | tee -a "$RUN/logs/run.txt"
     finish
+    ;;
+  contractor)
+    rm -f "$RUN/contraction.ready" "$RUN/contraction.failed" "$RUN/contraction.done"
+    COORDINATOR=""
+    if ! start_contractor; then echo "contraction did not start on $(hostname)" > "$RUN/contraction.failed"; exit 1; fi
+    echo "$(hostname)" > "$RUN/contraction.ready.tmp" && mv "$RUN/contraction.ready.tmp" "$RUN/contraction.ready"
+    until [[ -e "$RUN/client.done" ]]; do sleep 30; done
+    stop_contraction
+    echo "contraction sandboxes left: $($CONTAINER_CLI ps -q 2>/dev/null | wc -l)" | tee -a "$RUN/logs/run.txt"
+    touch "$RUN/contraction.done"
     ;;
   client)
     connect_to_server

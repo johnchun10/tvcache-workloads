@@ -74,7 +74,7 @@ trap cleanup EXIT
 $CONTAINER_CLI system service --time=0 "unix://$PODMAN_SOCKET" > "$RUN/logs/verify-podman.log" 2>&1 & PIDS+=($!)
 MANAGER_REPO="$TVROOT/container-manager-public" bash "$HERE/../start_manager.sh" \
   > "$RUN/logs/verify-manager.log" 2>&1 & PIDS+=($!)
-wait_for_port "$FLASK_PORT" 600 "container manager" || exit 1
+wait_for_port "$FLASK_PORT" "${MANAGER_WAIT:-1800}" "container manager" || exit 1   # slow scratch can take 10+ min, as in train_pilot.sh
 
 # 2. the run's snapshots: the training job saved their images and records to
 #    $RUN/snapshots, because its own image store went with its node. Only the

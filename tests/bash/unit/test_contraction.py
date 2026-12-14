@@ -196,6 +196,28 @@ def test_a_task_is_contracted_only_while_no_rollout_holds_it(tmp_path):
     assert events == ["resume", "pause"]
 
 
+def test_a_rollout_held_up_by_a_stopping_job_is_logged_with_its_wait(tmp_path):
+    class SlowToStop(FakeContractor):
+        async def stop(self, task):
+            if task in self.jobs:
+                await asyncio.sleep(0.2)
+            await super().stop(task)
+
+    async def go():
+        c = Coordinator(SlowToStop(), EventLog(tmp_path / "events.jsonl"), grace_seconds=0.01)
+        await c.release("t", await c.acquire("t"))  # no job yet: no wait
+        await asyncio.sleep(0.05)
+        await c.acquire("t")  # the job is running and takes 0.2 s to stop
+        await c.close()
+
+    asyncio.run(go())
+    records = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert [r["event"] for r in records] == ["resume", "pause", "wait"]
+    assert 0.2 <= records[-1]["wait_s"] < 1
+    totals = summarize(tmp_path / "events.jsonl")["totals"]
+    assert totals["rollout_waits"] == 1 and totals["longest_rollout_wait_s"] == records[-1]["wait_s"]
+
+
 def test_a_rollout_that_returns_within_the_grace_period_cancels_the_start(tmp_path):
     async def go():
         contractor, c = coordinator(tmp_path)
