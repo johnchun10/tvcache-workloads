@@ -197,3 +197,51 @@ def test_live_sandboxes_from_a_run_without_the_split_columns(tmp_path):
     # A long run's table is thinned to about 24 rows; every sample stays in metrics.json.
     many = [dict(sample, time=f"t{i}") for i in range(100)]
     assert len(stats.live_table(many)) == 5 + 20 + 1
+
+
+def _round(time, walltime, **fields):
+    return {"time": time, "elapsed": 0, "event": "round", "task": TASK, "deepest_depth": 2, "comparisons": 1,
+            "merges": 1, "restores": 2, "replays": 0, "unavailable": 0, "equal_comparisons": 1,
+            "fresh_starts": 0, "merged_nodes": 1, "walltime_s": walltime, **fields}
+
+
+def _two_windows(tmp_path, rounds, graph_t=150.5):
+    """Steps end at 150 and 250, begin at 100, 200 and 400: idle windows 150-200 and 250-400."""
+    run = make_run(tmp_path)
+    write_jsonl(run / "control.jsonl", [
+        {"t": 100, "event": "begin", "step": 1, "epoch": 0, "tasks": ["hello"]},
+        {"t": 150, "event": "end", "step": 1, "epoch": 0, "tasks": ["hello"], "last": False},
+        {"t": graph_t, "event": "graph", "task": TASK, "step": 1, "epoch": 0, "graph_depth": 2},
+        {"t": 200, "event": "idle", "task": TASK, "step": 2, "epoch": 0, "idle_s": 50},
+        {"t": 200, "event": "begin", "step": 2, "epoch": 0, "tasks": ["hello"]},
+        {"t": 250, "event": "end", "step": 2, "epoch": 0, "tasks": ["hello"], "last": True},
+        {"t": 250.5, "event": "graph", "task": TASK, "step": 2, "epoch": 0, "graph_depth": 3},
+        {"t": 400, "event": "idle", "task": TASK, "step": 3, "epoch": 1, "idle_s": 150},
+        {"t": 400, "event": "begin", "step": 3, "epoch": 1, "tasks": ["hello"]},
+    ])
+    write_jsonl(run / "contraction" / "events.jsonl", rounds)
+    return stats.run_metrics(run)["rounds"]
+
+
+def test_a_preempted_round_gets_its_own_idle_window(tmp_path):
+    # Starts at 152, preempted at 203: after the next step began at 200.
+    (r,) = _two_windows(tmp_path, [_round(203, 51, preempted=True, completed=False)])
+    assert (r["step"], r["idle_s"], r["walltime_s"]) == (1, 50, 51)
+
+
+def test_a_round_that_ends_before_its_graph_event_still_gets_that_graph(tmp_path):
+    # The step-1 graph is written at 170 (a slow dump); the round ran 151-160.
+    (r,) = _two_windows(tmp_path, [_round(160, 9)], graph_t=170)
+    assert (r["epoch"], r["step"], r["graph_depth"], r["idle_s"]) == (0, 1, 2, 50)
+
+
+def test_the_graph_events_ended_field_wins(tmp_path):
+    run_rounds = _two_windows(tmp_path, [_round(262, 10)])
+    (r,) = run_rounds
+    assert (r["step"], r["graph_depth"], r["idle_s"]) == (2, 3, 150)
+
+
+def test_median_execution_time_counts_only_commands_that_ran(tmp_path):
+    e0 = stats.run_metrics(make_run(tmp_path))["tasks"]["hello"][0]
+    assert e0["median_exec_s"] == 1.5  # a: 2 s, b: 1 s
+    assert round(e0["median_latency_s"], 6) == 1.7  # lookup to return: 2.2 s and 1.2 s

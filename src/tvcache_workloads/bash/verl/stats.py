@@ -189,7 +189,8 @@ def run_metrics(run: Path) -> dict:
             snapshot_bytes[match.group(1)] = int(match.group(2))
 
     per: Dict[tuple, dict] = defaultdict(lambda: defaultdict(float))
-    call_times: Dict[tuple, List[float]] = defaultdict(list)
+    call_times: Dict[tuple, List[float]] = defaultdict(list)  # lookup to return, per call
+    exec_times: Dict[tuple, List[float]] = defaultdict(list)  # runtime of each executed command
     inserted: Dict[str, set] = defaultdict(set)  # task -> literal paths executed and inserted
     runtime_of: Dict[str, Dict[tuple, float]] = defaultdict(dict)  # task -> path -> seconds
     lookups: Dict[tuple, dict] = {}
@@ -240,6 +241,7 @@ def run_metrics(run: Path) -> dict:
                 row = per[(task, clock.epoch(event["t"]))]
                 row["executed"] += 1
                 row["executed_s"] += event["runtime_s"]
+                exec_times[(task, clock.epoch(event["t"]))].append(event["runtime_s"])
         elif kind == "insert":
             inserted[task].add(tuple(event["path"]))
         elif kind == "snapshot":
@@ -262,6 +264,7 @@ def run_metrics(run: Path) -> dict:
     tasks: Dict[str, dict] = defaultdict(dict)
     for (task, epoch), row in sorted(per.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
         times = call_times.get((task, epoch), [])
+        runtimes = exec_times.get((task, epoch), [])
         lookups_n = row["lookups"]
         misses = lookups_n - row["hits"]
         tasks[task][epoch] = {
@@ -272,7 +275,11 @@ def run_metrics(run: Path) -> dict:
             "new_prefix_lpm_hit_rate": ratio(row["new_prefix_lpm_hits"], misses),
             "lpm_time_saved_pct": ratio(100 * row["lpm_saved_s"], row["lpm_saved_s"] + row["executed_s"]),
             "lpm_saved_unknown_calls": int(row["lpm_saved_unknown_calls"]),
-            "median_call_s": statistics.median(times) if times else None,
+            # What the agent waited for a call: hits are near 0, a miss adds its
+            # sandbox resume, the replayed calls and the snapshot after it.
+            "median_latency_s": statistics.median(times) if times else None,
+            # Only the commands that ran (executed_calls, executed_s).
+            "median_exec_s": statistics.median(runtimes) if runtimes else None,
             "executed_calls": int(row["executed"]),
             "executed_s": round(row["executed_s"], 2),
             "resumes": {k[len("resume_"):]: int(v) for k, v in row.items() if k.startswith("resume_")},
@@ -393,18 +400,34 @@ def contraction_rounds(run: Path, control: List[dict]) -> List[dict]:
     """One row per contraction job, from the coordinator's events: `round`
     (the full JobSummary, from a tvclient with Contractor(on_summary=...)) or,
     from an older tvclient, `job_end` (its log line). The graph it worked on
-    and its idle window come from control.jsonl."""
+    and its idle window come from control.jsonl.
+
+    Both are matched by when the job *started* (its end minus its walltime):
+    a job is written when it ends, and a preempted job ends after the next
+    step has begun, so matching by its end picks the following idle window.
+    A step's graph event is written after the cache dump it reads, which can
+    take longer than a short job, so a graph is placed at the step's end
+    (`ended`, or the matching `end` event in runs from before that field)."""
     events_path = run / "contraction" / "events.jsonl"
     events = read_jsonl([events_path]) if events_path.exists() else []
     kind = "round" if any(e["event"] == "round" for e in events) else "job_end"
-    graphs = sorted((e for e in control if e["event"] == "graph"), key=lambda e: e["t"])
-    idles = sorted((e for e in control if e["event"] == "idle"), key=lambda e: e["t"])
+    step_ends = {(e.get("epoch"), e.get("step")): e["t"] for e in control if e["event"] == "end"}
+    graphs = sorted(
+        ((g.get("ended", step_ends.get((g.get("epoch"), g.get("step")), g["t"])), g)
+         for g in control if g["event"] == "graph"),
+        key=lambda pair: pair[0],
+    )
+    # (window start, window end, event): the gap between a task's step end and its next step begin.
+    idles = sorted(((i["t"] - i["idle_s"], i["t"], i) for i in control if i["event"] == "idle"),
+                   key=lambda triple: triple[1])
+    slack = 1.0
     rows = []
     for r in (e for e in events if e["event"] == kind):
-        task, t = base_task(r["task"]), r["time"]
-        # The graph the job started on: the last step end of its task before it.
-        graph = next((g for g in reversed(graphs) if base_task(g["task"]) == task and g["t"] <= t), {})
-        idle = next((i for i in idles if base_task(i["task"]) == task and i["t"] >= t - 1), None)
+        task = base_task(r["task"])
+        start = r["time"] - (r.get("walltime_s") or 0)
+        graph = next((g for at, g in reversed(graphs) if base_task(g["task"]) == task and at <= start + slack), {})
+        idle = next((i for opened, closed, i in idles
+                     if base_task(i["task"]) == task and opened <= start + slack and closed >= start - slack), None)
         rows.append({
             "task": task, "epoch": graph.get("epoch"), "step": graph.get("step"),
             "preempted": r.get("preempted"), "completed": r.get("completed"),
@@ -460,7 +483,7 @@ def to_markdown(metrics: dict) -> str:
     out.append("")
 
     cols = ["lookups", "cache_hit_rate", "new_seq_hit_rate", "lpm_hit_rate", "new_prefix_lpm_hit_rate",
-            "lpm_time_saved_pct", "median_call_s", "nodes", "snapshots", "snapshot_bytes",
+            "lpm_time_saved_pct", "median_latency_s", "median_exec_s", "nodes", "snapshots", "snapshot_bytes",
             "graph_depth", "merged_nodes_in_graph", "rollouts", "length_truncated", "turn_capped", "passed"]
     out += ["## Cache metrics per task, per epoch", ""]
     if metrics["tasks"]:
@@ -513,11 +536,15 @@ def totals(metrics: dict) -> dict:
             last = epochs[max(epochs, key=int)]
             for k in ("nodes", "snapshots", "snapshot_bytes"):
                 last_epoch[k] = last_epoch.get(k, 0) + (last.get(k) or 0)
-    medians = [r["median_call_s"] for r in rows if r.get("median_call_s") is not None]
+    def median_of(name):
+        values = [r[name] for r in rows if r.get(name) is not None]
+        return statistics.median(values) if values else None
+
     return {"cache_hit_rate": weighted("cache_hit_rate"), "new_seq_hit_rate": weighted("new_seq_hit_rate"),
             "lpm_hit_rate": weighted("lpm_hit_rate"), "new_prefix_lpm_hit_rate": weighted("new_prefix_lpm_hit_rate"),
             "lpm_time_saved_pct": weighted("lpm_time_saved_pct"),
-            "median_call_s": statistics.median(medians) if medians else None, **last_epoch}
+            "median_latency_s": median_of("median_latency_s"), "median_exec_s": median_of("median_exec_s"),
+            **last_epoch}
 
 
 def compare(baseline: dict, method: dict) -> str:
@@ -535,7 +562,8 @@ def compare(baseline: dict, method: dict) -> str:
         ("method LPM hit rate / baseline LPM hit rate", ratio(m["lpm_hit_rate"] or 0, b["lpm_hit_rate"] or 0)),
         ("method new-prefix LPM rate / method LPM rate", ratio(m["new_prefix_lpm_hit_rate"] or 0, m["lpm_hit_rate"] or 0)),
         ("method % time saved by LPM / baseline", ratio(m["lpm_time_saved_pct"] or 0, b["lpm_time_saved_pct"] or 0)),
-        ("baseline median call time / method", ratio(b["median_call_s"] or 0, m["median_call_s"] or 0)),
+        ("baseline median call latency / method", ratio(b["median_latency_s"] or 0, m["median_latency_s"] or 0)),
+        ("baseline median execution time / method", ratio(b["median_exec_s"] or 0, m["median_exec_s"] or 0)),
         ("method nodes / baseline nodes", ratio(m.get("nodes", 0), b.get("nodes", 0))),
         ("method snapshots / baseline snapshots", ratio(m.get("snapshots", 0), b.get("snapshots", 0))),
         ("method snapshot bytes / baseline", ratio(m.get("snapshot_bytes", 0), b.get("snapshot_bytes", 0))),
