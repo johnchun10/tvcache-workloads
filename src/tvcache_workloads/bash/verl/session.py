@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from tvclient import TvcacheToolExecutor
+from tvclient import TestToolCall, TvcacheToolExecutor
 
 from tvcache_workloads.bash.contraction import ContractionGate
 from tvcache_workloads.bash.embedding import use_embedder
@@ -56,6 +56,10 @@ class CacheSettings:
     command_timeout_sec: float = 30.0
     snapshot_mode: str = "cold"
     trace_dir: str = ""  # TraceRecorder JSONL per worker process; needs tvclient's observer hooks
+    # Record the sandbox's state digest after every executed command (not
+    # the tests), so a replay (replay.py) can decide contraction's merges
+    # without containers. Costs one state probe per executed command.
+    trace_digests: bool = False
     max_output_chars: int = 4000
     # Seconds of un-snapshotted runtime before a snapshot. None keeps tvclient's
     # adaptive policy (a multiple of the measured fork cost).
@@ -93,6 +97,7 @@ class CacheSettings:
             "command_timeout_sec": get("command_timeout_sec", "TVCACHE_COMMAND_TIMEOUT", float),
             "snapshot_mode": get("snapshot_mode", "TVCACHE_SNAPSHOT_MODE"),
             "trace_dir": get("trace_dir", "TVCACHE_TRACE_DIR"),
+            "trace_digests": get("trace_digests", "TVCACHE_TRACE_DIGESTS", _as_bool),
             "max_output_chars": get("max_output_chars", "TVCACHE_MAX_OUTPUT_CHARS", int),
             "snapshot_threshold": get("snapshot_threshold", "TVCACHE_SNAPSHOT_THRESHOLD", float),
             "use_cache": get("use_cache", "TVCACHE_USE_CACHE", _as_bool),
@@ -125,7 +130,7 @@ def _remote_fork_bank():
     return _fork_bank
 
 
-def _trace_recorder(trace_dir: str):
+def _trace_recorder(trace_dir: str, digests: bool = False):
     """One TraceRecorder per worker process (all its rollouts, one file)."""
     global _recorder
     if _recorder is None:
@@ -134,9 +139,19 @@ def _trace_recorder(trace_dir: str):
             TraceRecorder,
         )
 
+        class CommandDigestRecorder(TraceRecorder):
+            """Digests the state after every executed command, not after the tests."""
+
+            def wants_digest(self, ctx, depth: int) -> bool:
+                return self.digest_every > 0 and not (
+                    depth == len(ctx.path) and isinstance(ctx.current, TestToolCall)
+                )
+
         directory = Path(trace_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        _recorder = TraceRecorder(directory / f"trace-{os.getpid()}.jsonl", BlobStore(directory / "blobs"))
+        _recorder = CommandDigestRecorder(
+            directory / f"trace-{os.getpid()}.jsonl", BlobStore(directory / "blobs"), digest_every=int(digests)
+        )
     return _recorder
 
 
@@ -222,7 +237,7 @@ def make_session(task: str, settings: CacheSettings) -> RolloutSession:
     )
     if not settings.use_cache:
         return RolloutSession(task, DirectExecutor(sandbox, task))
-    extra = {"observer": _trace_recorder(settings.trace_dir)} if settings.trace_dir else {}
+    extra = {"observer": _trace_recorder(settings.trace_dir, settings.trace_digests)} if settings.trace_dir else {}
     if settings.snapshot_threshold is not None:
         extra.update(adaptive=False, fixed_threshold_seconds=settings.snapshot_threshold)
     if settings.embedder:

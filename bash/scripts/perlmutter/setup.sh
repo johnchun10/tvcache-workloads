@@ -56,6 +56,11 @@ done
   -e "$TVROOT/tvcache-workloads/correctness" pyyaml pandas pyarrow httpx docker
 "$VERL_PY" -c "import verl, vllm, tvclient, tvverify, tvcache_workloads.bash.verl.session; print('python side ok: verl', verl.__version__, 'vllm', vllm.__version__)"
 
+# The manager's environment. start_manager.sh syncs it again on the CPU node,
+# which is a no-op once it exists here; downloading it there timed out.
+(cd "$TVROOT/container-manager-public" && UV_HTTP_TIMEOUT=300 "$TVROOT/bin/uv" sync --frozen --quiet) &&
+  echo "manager env ok"
+
 [[ -f "$MODEL/config.json" ]] || "$VERL_PY" -c "import sys; from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3.5-4B', local_dir=sys.argv[1])" "$MODEL"
 echo "model at $MODEL"
 # Load its config and chat template now, so a model this environment cannot
