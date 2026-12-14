@@ -6,4 +6,5 @@ rollouts/
 results/
 .ruff_cache/
 .DS_Store
+sql/livesqlbench_sqlite_gt_kg_testcases_20260601.jsonl
 *.egg-info/
