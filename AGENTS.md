@@ -6,8 +6,8 @@ Context for coding agents working in this repo.
 
 `tvcache-workloads` connects workloads to TVCache, a cache for agent tool calls. A cache
 hit returns the stored result; a miss resumes from the deepest saved snapshot and runs
-only the missing commands. Only the Bash workload (Terminal-Bench) exists so far. SQL is
-planned and should go in its own subpackage (`src/tvcache_workloads/sql/`, `sql/`, `tests/sql/`).
+only the missing commands. The Bash workload (Terminal-Bench) is the main one. SQL is a local
+SQLite trace workload in its own subpackage (`src/tvcache_workloads/sql/`, `sql/`, `tests/sql/`).
 
 ## The system (separate repos, cloned side by side under one parent folder)
 
@@ -59,7 +59,7 @@ the open tasks.
 - `verl/trainer.py`, `verl/train.py`: veRL's trainer with step hooks, so the fork bank is
   warmed one batch ahead and every step boundary is logged.
 - `verify.py`: tvverify adapter (`HelloWorldAdapter`, rollouts from `bash/traces/`).
-- `cache_admin.py`: `release_task_snapshots` marks a task's snapshots for eviction, then drains them. The drain is global across the cache server.
+- `cache_admin.py`: re-exports `../cache_admin.py` (shared with SQL). `release_task_snapshots` marks a task's snapshots for eviction, then drains them. The drain is global across the cache server.
 
 ## Invariants (don't break)
 
