@@ -23,6 +23,11 @@
 #                       node, runs contraction with its own manager, so the
 #                       first CPU node runs only what a TVCache run does
 #                       (train_pilot.sh ROLE=contractor)
+#   --learn-noops       with --cache contraction: contraction learns which
+#                       command shapes leave the state unchanged, and rollouts
+#                       skip the snapshot after them (train_pilot.sh LEARN_NOOPS)
+#   --defer-deletes     with --cache contraction: snapshots merged away are
+#                       listed, not deleted, during training (DEFER_DELETES)
 # Every other flag is a run.sh flag (--threshold, --epochs, --top-k, ...).
 #
 # From the environment:
@@ -47,6 +52,8 @@ while [[ $# -gt 0 ]]; do
     --split)  need "$@"; SPLIT="$2"; shift 2 ;;
     --total)  need "$@"; TOTAL="$2"; shift 2 ;;
     --contraction-node) export CONTRACTION_NODE=1; shift ;;
+    --learn-noops)   export LEARN_NOOPS=1; shift ;;
+    --defer-deletes) export DEFER_DELETES=1; shift ;;
     *)        RUN_ARGS+=("$1"); shift ;;
   esac
 done
@@ -69,6 +76,8 @@ settings="$(bash "$HERE/run.sh" "$PRESET" ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} --dry-
 # What tvverify's job needs to know: is it on, and which cache does a single-mode run use
 VERIFY_ON=0; [[ "$settings" == *"tvverify on"* ]] && VERIFY_ON=1
 ONE_CACHE="$(sed -n 's/^  cache: \([a-z]*\).*/\1/p' <<<"$settings")"
+[[ "${LEARN_NOOPS:-0}${DEFER_DELETES:-0}" == 00 || ( -z "$CACHES" && "$ONE_CACHE" == contraction ) ]] ||
+  { echo "--learn-noops and --defer-deletes need --cache contraction" >&2; exit 2; }
 [[ "${CONTRACTION_NODE:-0}" != 1 || "$ONE_CACHE" == contraction ]] ||
   { echo "--contraction-node needs --cache contraction (got '$ONE_CACHE')" >&2; exit 2; }
 VERIFY_TIME="${VERIFY_TIME:-}"

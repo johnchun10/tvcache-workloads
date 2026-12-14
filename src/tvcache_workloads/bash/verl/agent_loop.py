@@ -58,6 +58,8 @@ class TvcacheToolAgentLoop(ToolAgentLoop):
             "calls": output.extra_fields.get(CALLS_KEY, 0),
             "failed_calls": output.extra_fields.get("tb_failed_calls", 0),
             "timed_out": bool(session is not None and session.timed_out),
+            # Snapshots skipped after read-only command shapes (TVCACHE_NOOP_SHAPES).
+            "skipped_snapshots": getattr(getattr(session, "executor", None), "skipped_snapshots", 0),
             "test": output.extra_fields.get(TEST_KEY),
         })
         return output

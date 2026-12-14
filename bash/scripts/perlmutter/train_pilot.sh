@@ -74,6 +74,8 @@ THRESHOLD="${THRESHOLD:-0.9}"          # contraction: similarity threshold
 EMBEDDER="${EMBEDDER:-minilm}"         # contraction: minilm | embeddinggemma2 | a sentence-transformers model name
 BUDGET="${BUDGET:-32}"                 # contraction: live sandboxes all jobs share
 CONTRACTION_NODE="${CONTRACTION_NODE:-0}" # contraction: 1 = on a CPU node of its own (ROLE=contractor; submit_hetjob.sh)
+LEARN_NOOPS="${LEARN_NOOPS:-0}"        # contraction: 1 = learn read-only command shapes while replaying; rollouts skip the snapshot after them (noop_shapes.py)
+DEFER_DELETES="${DEFER_DELETES:-0}"    # contraction: 1 = the sidecar lists merged-away snapshots instead of deleting them during training
 RECORD="${RECORD:-0}"                  # 1 = a recording for replay.py: CACHE=tvcache, trace with a state digest after every command
 FORK_BANK="${FORK_BANK:-1}"            # TVCache's prewarming: warm roots for the next batch, pre-forked hot snapshots
 TOP_K="${TOP_K:-10}"                   # fork bank: hot snapshots pre-forked per batch
@@ -86,6 +88,8 @@ case "$ROLE" in all|server|client|contractor) ;; *) echo "ROLE must be all, serv
 [[ "$CONTRACTION_NODE" == 0 || ( "$CACHE" == contraction && "$ROLE" != all ) ]] || {
   echo "CONTRACTION_NODE=1 needs CACHE=contraction and a two-node job (submit_hetjob.sh)" >&2; exit 2; }
 [[ "$ROLE" != contractor || "$CONTRACTION_NODE" == 1 ]] || { echo "ROLE=contractor needs CONTRACTION_NODE=1" >&2; exit 2; }
+[[ ( "$LEARN_NOOPS" == 0 && "$DEFER_DELETES" == 0 ) || "$CACHE" == contraction ]] || {
+  echo "LEARN_NOOPS and DEFER_DELETES are contraction settings (CACHE=contraction)" >&2; exit 2; }
 [[ "$MODE" != prebuild || "$ROLE" == all ]] || { echo "MODE=prebuild runs with ROLE=all" >&2; exit 2; }
 mkdir -p "$RUN/logs"
 
@@ -173,8 +177,17 @@ if [[ "$CACHE" == contraction ]]; then
   export TVCACHE_EMBEDDER="$EMBEDDER"
   export TVCACHE_CONTRACTION_PORT="${TVCACHE_CONTRACTION_PORT:-$TVCACHE_CONTRACTION_PORT_DEFAULT}"
   export TVCACHE_EMBED_PORT="${TVCACHE_EMBED_PORT:-$TVCACHE_EMBED_PORT_DEFAULT}"
+  NOOP_BOOK="$RUN/contraction/noop_shapes.json"
+  LEARN_ARGS=()
+  if [[ "$LEARN_NOOPS" == 1 ]]; then
+    export TVCACHE_NOOP_SHAPES="$NOOP_BOOK"   # rollouts read it; the coordinator writes it
+    LEARN_ARGS=(--learn-noops "$NOOP_BOOK")
+  else
+    export TVCACHE_NOOP_SHAPES=""
+  fi
 else
-  export TVCACHE_EMBEDDER="" TVCACHE_CONTRACTION_PORT="" TVCACHE_EMBED_PORT=""
+  export TVCACHE_EMBEDDER="" TVCACHE_CONTRACTION_PORT="" TVCACHE_EMBED_PORT="" TVCACHE_NOOP_SHAPES=""
+  LEARN_ARGS=()
 fi
 
 # The task set: a list of names is copied into $RUN/tasks, which then is the
@@ -206,14 +219,14 @@ fi
 {
   echo "run: $RUN (role $ROLE on $(hostname))"
   echo "mode $MODE, cache $CACHE (build $TVCACHE_VARIANT), snapshot threshold ${TVCACHE_SNAPSHOT_THRESHOLD:-adaptive}"
-  [[ "$CACHE" == contraction ]] && echo "contraction: threshold $THRESHOLD, embedder $EMBEDDER, budget $BUDGET sandboxes"
+  [[ "$CACHE" == contraction ]] && echo "contraction: threshold $THRESHOLD, embedder $EMBEDDER, budget $BUDGET sandboxes, learn read-only shapes $LEARN_NOOPS, defer deletes $DEFER_DELETES"
   [[ "$FORK_BANK" == 1 ]] && echo "fork bank: $ROLLOUTS warm roots per task of the next batch, top $TOP_K hot snapshots"
   echo "epochs $EPOCHS, rollouts/task $ROLLOUTS, tasks/batch $BATCH, max tokens/rollout $MAX_TOKENS, max turns $MAX_TURNS, tvverify $VERIFY, seed $SEED"
   echo "model $(basename "$MODEL"), thinking $THINKING, temperature $TEMPERATURE, GPUs $N_GPUS"
   echo "tasks ($(echo $TASK_NAMES | wc -w | tr -d ' ')): $TASK_NAMES"
 } | tee -a "$RUN/logs/run.txt"
 if [[ ( "$ROLE" == server || "$ROLE" == all ) ]]; then
-  for name in PRESET MODE CACHE RECORD TVCACHE_VARIANT THRESHOLD EMBEDDER BUDGET CONTRACTION_NODE FORK_BANK TOP_K EPOCHS ROLLOUTS BATCH MAX_TOKENS \
+  for name in PRESET MODE CACHE RECORD TVCACHE_VARIANT THRESHOLD EMBEDDER BUDGET CONTRACTION_NODE LEARN_NOOPS DEFER_DELETES FORK_BANK TOP_K EPOCHS ROLLOUTS BATCH MAX_TOKENS \
               MAX_TURNS COMMAND_TIMEOUT VERIFY CHECK_NODES N_GPUS MODEL THINKING TEMPERATURE SEED TASKS_ROOT TASK_NAMES TVCACHE_SNAPSHOT_THRESHOLD \
               TVCACHE_STATE_ROOTS TVCACHE_STATE_PACKAGES; do
     printf '%s=%q\n' "$name" "${!name-}"
@@ -294,6 +307,7 @@ start_services() {
   if [[ "$TVCACHE_USE_CACHE" == 1 ]]; then
     local bank=()
     [[ "$FORK_BANK" == 1 ]] && bank=(--control-port "$TVCACHE_CONTROL_PORT" --top-k "$TOP_K" --roots-per-task "$ROLLOUTS")
+    [[ "$DEFER_DELETES" == 1 ]] && bank+=(--defer-deletes "$RUN/deferred_deletes.jsonl")
     "$VERL_PY" "$HERE/cache_sidecar.py" --dump-dir "$RUN/dumps" --port "$TVCACHE_PORT" \
       --manager-url "$TVCACHE_MANAGER_URL" --interval "${DUMP_INTERVAL:-600}" ${bank[@]+"${bank[@]}"} \
       > "$RUN/logs/sidecar.log" 2>&1 &
@@ -321,7 +335,7 @@ start_services() {
     # 0.0.0.0: rollouts on a client node hold and release tasks here too
     "$VERL_PY" -m tvcache_workloads.bash.contraction serve --threshold "$THRESHOLD" --max-sandboxes "$BUDGET" \
       --host 0.0.0.0 --port "$TVCACHE_CONTRACTION_PORT" --cache-port "$TVCACHE_PORT" --manager-url "$TVCACHE_MANAGER_URL" \
-      --events "$RUN/contraction/events.jsonl" > "$RUN/logs/contraction.log" 2>&1 &
+      --events "$RUN/contraction/events.jsonl" ${LEARN_ARGS[@]+"${LEARN_ARGS[@]}"} > "$RUN/logs/contraction.log" 2>&1 &
     COORDINATOR=$!
     wait_for_port "$TVCACHE_CONTRACTION_PORT" 60 "contraction coordinator" || return 1
   fi
@@ -382,7 +396,7 @@ start_contractor() {
   "$VERL_PY" -m tvcache_workloads.bash.contraction serve --threshold "$THRESHOLD" --max-sandboxes "$BUDGET" \
     --host 0.0.0.0 --port "$TVCACHE_CONTRACTION_PORT" --cache-host "$host" --cache-port "$TVCACHE_PORT" \
     --manager-url "http://127.0.0.1:$FLASK_PORT" --fresh-starts --sandbox-nice 0 \
-    --events "$RUN/contraction/events.jsonl" > "$RUN/logs/contraction.log" 2>&1 &
+    --events "$RUN/contraction/events.jsonl" ${LEARN_ARGS[@]+"${LEARN_ARGS[@]}"} > "$RUN/logs/contraction.log" 2>&1 &
   COORDINATOR=$!
   wait_for_port "$TVCACHE_CONTRACTION_PORT" 60 "contraction coordinator" || return 1
   echo "contractor: coordinator on $(hostname), cache $host:$TVCACHE_PORT, its own manager" | tee -a "$RUN/logs/run.txt"

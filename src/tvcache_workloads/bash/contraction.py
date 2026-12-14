@@ -26,6 +26,7 @@ Every decision is appended to the events file with a timestamp:
   groups           one sibling listing: how many similar pairs the server found
   apply            one group applied: how many classes were merged
   job_end          a job's totals (comparisons, merges, restores, replays)
+  noops            with --learn-noops: probes so far, shapes seen, shapes read-only
   round            the same job's full JobSummary (similar pairs, equal
                    comparisons, sandboxes built, preempted, walltime), when
                    tvclient's Contractor takes on_summary; read by verl/stats.py
@@ -358,6 +359,27 @@ async def serve(args: argparse.Namespace) -> None:
         if "restore_snapshots" not in inspect.signature(Contractor).parameters:
             raise SystemExit("--fresh-starts needs a tvclient whose Contractor takes restore_snapshots")
         extra["restore_snapshots"] = False
+    book = observer = None
+    if args.learn_noops is not None:
+        # Probe the state around replayed commands and save which command
+        # shapes left it unchanged; rollouts skip the snapshot after those.
+        if "observer" not in inspect.signature(Contractor).parameters:
+            raise SystemExit("--learn-noops needs a tvclient whose Contractor takes observer")
+        from tvcache_workloads.bash.noop_shapes import ShapeBook, make_observer
+
+        book = ShapeBook.load(args.learn_noops)
+        observer = extra["observer"] = make_observer(book)
+        book.save(args.learn_noops)
+        summarize_round = extra.get("on_summary")
+
+        def on_summary(task, summary):
+            if summarize_round is not None:
+                summarize_round(task, summary)
+            book.save(args.learn_noops)
+            events.write("noops", task, probes=observer.probes, recorded=observer.recorded,
+                         shapes=len(book.counts), read_only=len(book.to_json()["read_only"]))
+
+        extra["on_summary"] = on_summary
     contractor = Contractor(
         sandbox, BashToolCall, args.threshold, args.max_sandboxes,
         host=args.cache_host, port=args.cache_port, timeout=args.cache_timeout, **extra,
@@ -365,7 +387,8 @@ async def serve(args: argparse.Namespace) -> None:
     skip = frozenset(task for task, learned in load_calibration().items() if not learned.get("comparable", True))
     coordinator = Coordinator(contractor, events, args.grace, args.lease, skip)
     events.write("serve", threshold=args.threshold, max_sandboxes=args.max_sandboxes, skip=sorted(skip),
-                 manager_url=args.manager_url, fresh_starts=args.fresh_starts, sandbox_nice=args.sandbox_nice)
+                 manager_url=args.manager_url, fresh_starts=args.fresh_starts, sandbox_nice=args.sandbox_nice,
+                 learn_noops=str(args.learn_noops) if args.learn_noops else None)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -382,6 +405,8 @@ async def serve(args: argparse.Namespace) -> None:
     finally:
         server.close()
         await coordinator.close(args.final_wait)
+        if book is not None:
+            book.save(args.learn_noops)
         events.write("closed")
 
 
@@ -404,6 +429,10 @@ def main() -> None:
     run.add_argument("--fresh-starts", action="store_true",
                      help="never restore the cache's snapshots: start each sandbox fresh and replay its path "
                           "(for a manager on its own node, which the snapshots are not on)")
+    run.add_argument("--learn-noops", type=Path, default=None,
+                     help="probe the state around replayed commands and keep, in this JSON file, "
+                          "which command shapes left it unchanged (noop_shapes.py); rollouts with "
+                          "TVCACHE_NOOP_SHAPES set to the same file skip the snapshot after those")
     run.add_argument("--snapshot-mode", default=os.environ.get("TVCACHE_SNAPSHOT_MODE") or "cold")
     run.add_argument("--grace", type=float, default=2.0, help="seconds a task must be free before contracting")
     run.add_argument("--lease", type=float, default=5400.0, help="seconds after which a rollout's hold expires")
