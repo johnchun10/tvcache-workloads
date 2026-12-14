@@ -6,10 +6,13 @@ about real Docker behavior; see tests/bash/e2e for that.
 
 import asyncio
 import json
+import re
 
 import pytest
 from fake_manager import FakeManager
-from tvclient import TestToolCall as SentinelTestCall  # renamed so pytest does not collect it
+from tvclient import (
+    TestToolCall as SentinelTestCall,  # renamed so pytest does not collect it
+)
 
 from tvcache_workloads.bash import (
     COLD_PREFIX,
@@ -17,6 +20,7 @@ from tvcache_workloads.bash import (
     BashToolCall,
     CommandTimeout,
     ManagerError,
+    ManagerUnavailable,
     SandboxConfig,
     SnapshotContractError,
     TerminalBenchSandbox,
@@ -80,16 +84,22 @@ def test_execute_returns_only_the_commands_output(Sandbox, fake):
     assert run(scenario()) == "Hello, world!"
 
 
-def test_user_command_is_sent_unchanged_between_marker_commands(Sandbox, fake):
+def test_user_command_is_sent_as_one_safe_line_between_marker_commands(Sandbox, fake):
+    from tvcache_workloads.bash.sandbox import shell_line
+
+    command = "cd /app\necho 'it''s' > a.txt # note"
+
     async def scenario():
         sandbox = await started(Sandbox)
-        await sandbox.execute(BashToolCall("pwd"))
+        await sandbox.execute(BashToolCall(command))
 
     run(scenario())
     commands = [c["command"] for c in fake.calls("/execute")]
     assert len(commands) == 3
     assert commands[0].startswith("printf '__TVB%s_%s__\\n' BEGIN ")
-    assert commands[1] == "pwd"
+    assert commands[1] == shell_line(command)
+    # one line of plain characters: nothing in the command can reach the shell unquoted
+    assert re.fullmatch(r"""eval "\$\(printf %s '[A-Za-z0-9+/=]+' \| base64 -d\)" < /dev/null""", commands[1])
     assert commands[2].startswith("printf '__TVB%s_%s__\\n' END ")
     assert all(c["blocking"] is True and c["timeout"] == 5 for c in fake.calls("/execute"))
 
@@ -260,6 +270,84 @@ def test_stop_of_unknown_id_raises(Sandbox):
         run(Sandbox(task_name="hello-world", env_id="term_gone").stop())
 
 
+def retrying(fake, events, **overrides):
+    config = dict(manager_url="http://fake", transport=fake.transport(), on_event=events.append,
+                  stop_retry_seconds=0.0)
+    return TerminalBenchSandbox.with_config(SandboxConfig(**{**config, **overrides}))
+
+
+def test_stop_that_times_out_is_asked_again_until_the_terminal_is_gone(fake, events):
+    # The manager finishes the first stop after the client gave up; the second
+    # /stop then finds no such terminal, which means the stop is done.
+    fake.late["/stop"] = 1
+
+    async def scenario():
+        sandbox = await started(retrying(fake, events))
+        await sandbox.stop()
+
+    run(scenario())
+    assert fake.terminals == {}
+    assert len(fake.calls("/stop")) == 2
+    assert [e["attempts"] for e in events if e["op"] == "stop"] == [2]
+
+
+def test_stop_keeps_asking_while_the_manager_stays_slow(fake, events):
+    fake.late["/stop"] = 3
+
+    async def scenario():
+        await (await started(retrying(fake, events))).stop()
+
+    run(scenario())
+    assert len(fake.calls("/stop")) == 4 and fake.terminals == {}
+
+
+def test_stop_gives_up_after_stop_give_up_seconds(fake, events):
+    fake.late["/stop"] = 1
+
+    async def scenario():
+        await (await started(retrying(fake, events, stop_give_up_seconds=0.0))).stop()
+
+    with pytest.raises(ManagerUnavailable):
+        run(scenario())
+    assert len(fake.calls("/stop")) == 1
+
+
+def test_stop_without_retry_raises_on_a_timeout_as_before(fake, events):
+    fake.late["/stop"] = 1
+    Sandbox = TerminalBenchSandbox.with_config(SandboxConfig(manager_url="http://fake", transport=fake.transport()))
+
+    async def scenario():
+        await (await started(Sandbox)).stop()
+
+    with pytest.raises(ManagerUnavailable):
+        run(scenario())
+    assert len(fake.calls("/stop")) == 1
+
+
+def test_stop_with_retry_still_raises_for_an_unknown_id_on_the_first_try(fake, events):
+    with pytest.raises(ManagerError):
+        run(retrying(fake, events)(task_name="hello-world", env_id="term_gone").stop())
+
+
+def test_nice_is_sent_on_start_and_restore_only_when_set(fake, events):
+    async def scenario(Sandbox):
+        live = await started(Sandbox)
+        handle = await live.fork()
+        restored = Sandbox(task_name="hello-world", env_id=handle.get_id())
+        await restored.start()
+
+    run(scenario(TerminalBenchSandbox.with_config(SandboxConfig(manager_url="http://fake", transport=fake.transport()))))
+    assert all("nice" not in c for c in fake.calls("/start") + fake.calls("/restore"))
+    run(scenario(retrying(fake, events, nice=19)))
+    assert [c.get("nice") for c in fake.calls("/start")] == [None, 19]
+    assert [c.get("nice") for c in fake.calls("/restore")] == [None, 19]
+
+
+def test_nice_outside_0_to_19_is_rejected():
+    with pytest.raises(ValueError):
+        SandboxConfig(nice=20)
+
+
 def test_test_tool_call_routes_to_test_endpoint(Sandbox, fake):
     async def scenario():
         sandbox = await started(Sandbox)
@@ -309,3 +397,84 @@ def test_events_report_lifecycle_costs(Sandbox, events):
     run(scenario())
     assert [e["op"] for e in events] == ["start", "snapshot", "restore", "execute", "stop"]
     assert all(e["seconds"] >= 0 for e in events)
+
+
+# ---- shell_line in a real shell: the manager's completion signal always runs ----
+
+DONE = "__SIGNAL_RAN__"
+
+
+def _run_typed(line: str, tmp_path, timeout: float = 20):
+    """Runs `<line>; echo DONE` as the manager types it (the echo stands for
+    `tmux wait -S done`), with a standard input that stays open and silent,
+    like the terminal's. A line that hangs is killed after `timeout`, so its
+    output has no DONE."""
+    import subprocess
+    import threading
+
+    process = subprocess.Popen(
+        ["bash", "-c", f"{line}; echo {DONE}"], cwd=tmp_path, text=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    timer = threading.Timer(timeout, process.kill)  # stdin stays open and silent, as a terminal's does
+    timer.start()
+    try:
+        output = process.stdout.read()
+        process.wait()
+        return output
+    finally:
+        timer.cancel()
+        process.stdin.close()
+
+
+needs_shell = pytest.mark.skipif(
+    not all(__import__("shutil").which(tool) for tool in ("bash", "base64")), reason="needs bash and base64"
+)
+
+# Commands from the first main20 runs' hung rollouts, and one of each kind.
+HANGS_WHEN_TYPED_RAW = [
+    "awk 'NR>1 {printf \"%f\", ($1-$3)\" \"($1-$5)*100/$1}\")",  # syntax error: the shell runs none of the line
+    "echo ' ?universityName . } } > solution.sparql",  # unclosed quote
+    "cat >> repo.sh <<EOF",  # here-document that never ends
+    "ls # list the files",  # the signal becomes part of the comment
+    "echo one \\",  # the backslash escapes the separator before the signal
+    "cat",  # reads the terminal
+    "base64 -d",
+    "read answer",
+    "bash",  # a shell waiting for commands
+]
+
+
+@needs_shell
+@pytest.mark.parametrize("command", HANGS_WHEN_TYPED_RAW)
+def test_no_command_can_keep_the_completion_signal_from_running(command, tmp_path):
+    from tvcache_workloads.bash.sandbox import shell_line
+
+    output = _run_typed(shell_line(command), tmp_path)
+    assert output.splitlines()[-1:] == [DONE], output
+
+
+@needs_shell
+def test_a_raw_command_can_swallow_the_signal_which_is_what_hung(tmp_path):
+    # (a line of its own: the shell's syntax error message quotes the typed text)
+    assert DONE not in _run_typed("ls # list the files", tmp_path).splitlines()  # typed unchanged, as before
+    assert DONE not in _run_typed("echo ok |", tmp_path).splitlines()  # a syntax error: nothing on the line runs
+
+
+@needs_shell
+def test_wrapped_commands_keep_their_meaning_and_the_shells_state(tmp_path):
+    from tvcache_workloads.bash.sandbox import shell_line
+
+    (tmp_path / "sub").mkdir()
+    # the working directory and variables set by one command are there for the next
+    line = "; ".join(shell_line(c) for c in ("cd sub", "export GREETING='hi there'", 'echo "$GREETING" from "$(basename "$PWD")"'))
+    assert _run_typed(line, tmp_path).splitlines() == ["hi there from sub", DONE]
+    # a multi-line command runs as written: a here-document, then a second command
+    script = "cat > note.txt <<EOF\nline 'one'\n  line \"two\" $HOME is not $(echo expanded)?\nEOF\nwc -l < note.txt"
+    assert _run_typed(shell_line(script), tmp_path).split() == ["2", DONE]
+    assert (tmp_path / "note.txt").read_text().startswith("line 'one'\n  line \"two\" ")
+    # quotes, history characters, tabs and non-ASCII text arrive unchanged
+    odd = "printf '%s\\n' \"a!b\" 'c\td' \"$((6*7))\" 'naïve ✓' \\!"
+    assert _run_typed(shell_line(odd), tmp_path).splitlines() == ["a!b", "c\td", "42", "naïve ✓", "!", DONE]
+    # a syntax error is printed, like any other output
+    assert "syntax error" in _run_typed(shell_line("echo ok |"), tmp_path)

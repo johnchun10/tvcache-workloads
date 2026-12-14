@@ -20,11 +20,15 @@ Clone these side by side:
 
 ```text
 tvcache/
-  tvclient/                   github.com/abhivijay96/tvclient
-  tvcache-rust/               github.com/abhivijay96/tvcache-rust
-  container-manager-public/   github.com/johnchun10/container-manager-public (branch cold-snapshots)
+  tvclient/                   github.com/johnchun10/tvclient
+  tvcache-rust/               github.com/johnchun10/tvcache-rust
+  container-manager-public/   github.com/johnchun10/container-manager-public
   tvcache-workloads/          this repo
 ```
+
+Use `main` of our forks for all four. Upstream `tvclient` and `tvcache-rust`
+(github.com/abhivijay96) do not have embeddings, graph contraction, the
+correctness fixes or the fork bank changes yet.
 
 You need Docker, [uv](https://docs.astral.sh/uv/), and Rust. Then:
 
@@ -44,7 +48,8 @@ It prints whether each step was a cache hit or executed, its output, and timings
 then deletes its snapshots. Useful options:
 
 - `--snapshot-mode parked` works with the original manager, which lacks the snapshot endpoints.
-- `--embed` stores command embeddings. This needs tvclient PR #2 and tvcache-rust PR #1, upgraded together, plus `sentence-transformers`.
+- `--embed` stores command embeddings (`--embedding-model minilm` or `embeddinggemma2`).
+  This needs `sentence-transformers`.
 
 ## Tests
 
@@ -72,4 +77,32 @@ async with TvcacheToolExecutor(Sandbox, BashToolCall, "hello-world") as ex:
 - Very long output (over about 2000 lines) can't be captured. It's returned as `Failed to execute`, and that result is never cached.
 - Every command is assumed to change state unless created with `mutates=False`.
 - Snapshots keep files, the current directory, and exported variables. They don't keep running programs or unexported variables. See [snapshot design](docs/snapshot-design.md).
-- Environment comparison isn't implemented here; `TerminalBenchSandbox` has no `equals`.
+- `TerminalBenchSandbox.equals()` compares two live sandboxes by a state digest hashed inside
+  the container: files under the watched roots, exported variables, cwd and, optionally,
+  installed packages (`state.py`). tvverify and graph contraction both use it.
+
+## Correctness checks (tvverify)
+
+`verify.py` plugs this workload into tvverify (`correctness/`). With the manager running:
+
+```bash
+uv sync --group verify
+uv run python -m tvverify check --adapter tvcache_workloads.bash.verify:HelloWorldAdapter --suite contract
+uv run python -m tvverify check --adapter tvcache_workloads.bash.verify:HelloWorldAdapter --rollouts 5
+```
+
+`contract` checks the sandbox alone. The full run sends the trace's rollouts through a fresh
+cache server and replays every cached node from a fresh container. It starts many containers,
+so expect it to take minutes. `OLDPWD` is reported but not compared: restoring a snapshot
+replays `cd`, which overwrites it.
+
+## RL training (veRL) and Perlmutter
+
+`src/tvcache_workloads/bash/verl/` trains on Terminal-Bench with veRL's
+ToolAgentLoop, sending every `bash` call through TVCache (one executor per
+trajectory) and rewarding -1 / 0 / 1 for no tool call / tests failed / tests
+passed. `bash/scripts/perlmutter/` runs it on NERSC Perlmutter (podman-hpc
+instead of Docker) with no cache, TVCache, or TVCache with graph contraction,
+checks the cache it built with `tvverify check-graph`, and writes one report
+per run; see its README. `bash/docs/status.md` lists what is verified and what
+is still open.
